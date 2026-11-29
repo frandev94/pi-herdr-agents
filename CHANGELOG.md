@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `hc_subagent` and `hc_renew` no longer give up early when messages typed into the parent end their waits. They wait for the first task's delivery for up to 90 seconds in total, with at least one second between waits that return at once.
+- `hc_renew` sends the task right away when the new session is already idle, instead of waiting for the previous session's turn.
+
 ## 0.11.0
 
 - Queue every `hc_send` on the recipient's machine, including cross-machine peers. Use absolute mailbox paths validated against the recipient's terminal and Herdr Core ID, including on Windows. A successful send returns the target, queue confirmation, and message ID.

@@ -767,6 +767,7 @@ test('hc_renew types /new, waits for a new session, and sends the new task', asy
         session = 's2';
         return stdout({});
       case 'wait':
+        calls.push(args);
         return stdout({});
       case 'send':
         calls.push(args);
@@ -798,6 +799,41 @@ test('hc_renew types /new, waits for a new session, and sends the new task', asy
     ['keys', '--json', '--', 't5', '/', 'n', 'e', 'w', 'enter'],
     ['send', '--json', '--if', 'idle', '--', 't5', expect.stringContaining('Next unit')],
   ]);
+});
+
+test('hc_renew waits when the new session does not report idle yet', async () => {
+  let status = 'done';
+  let session = 's1';
+  const calls: string[] = [];
+  const invoke = register(async (_command, args) => {
+    if (args[0] !== 'get' && args[0] !== 'ls') calls.push(args[0]!);
+    switch (args[0]) {
+      case 'get':
+        if (args.at(-1) === self.address) return stdout(self);
+        return stdout({
+          ...child,
+          labels: { 'pi-herdr-agents.session': session },
+          status: { app: 'pi', state: status },
+        });
+      case 'ls':
+        return stdout({ terminals: [child] });
+      case 'keys':
+        // The label changes before Pi reports the new session's status.
+        session = 's2';
+        return stdout({});
+      case 'wait':
+        status = 'idle';
+        return stdout({ ended: true, reason: 'status', status: 'idle' });
+      case 'send':
+        return stdout({ started: true, turn: 1 });
+      default:
+        throw new Error(`Unexpected ${args[0]}`);
+    }
+  });
+  expect(
+    (await invoke('hc_renew', { target: child.address, task: 'Next unit' })).details,
+  ).toMatchObject({ first_message: { sent: true, started: true, attempts: 1 } });
+  expect(calls).toEqual(['keys', 'wait', 'send']);
 });
 
 const root = { address: 't2', parent: null, state: 'live' };
@@ -1169,6 +1205,39 @@ test('hc_subagent keeps waiting for a slow Pi and retries after a status change'
   ).toMatchObject({ first_message: { sent: true, started: true, attempts: 3 } });
   expect(sends).toHaveLength(2);
 });
+
+test('hc_subagent keeps waiting when messages to the parent end its waits', async () => {
+  let messages = 3;
+  const calls: string[][] = [];
+  const invoke = register(async (command, args) => {
+    if (command !== 'hc') return { ...stdout(null), stdout: executable + '\n' };
+    if (args[0] !== 'run') calls.push(args);
+    switch (args[0]) {
+      case 'run':
+        return stdout(child);
+      case 'wait':
+        if (messages-- > 0) return stdout({ ended: false, reason: 'message', from: 't9' });
+        return stdout({ ended: true, reason: 'status', status: 'idle' });
+      case 'get':
+        // Pi is still starting while the messages arrive.
+        return stdout({
+          ...child,
+          status: { app: 'pi', state: messages < 0 ? 'idle' : 'working' },
+        });
+      case 'send':
+        return stdout({ started: true, turn: 0 });
+      default:
+        throw new Error(`Unexpected ${args[0]}`);
+    }
+  });
+  const began = performance.now();
+  expect(
+    (await invoke('hc_subagent', { name: 'review', task: 'Review the change' })).details,
+  ).toMatchObject({ first_message: { sent: true, started: true, attempts: 1 } });
+  // Waits that end at once are spaced out instead of called in a tight loop.
+  expect(performance.now() - began).toBeGreaterThanOrEqual(2_900);
+  expect(calls.map(([name]) => name)).toEqual(['wait', 'wait', 'wait', 'wait', 'get', 'send']);
+}, 10_000);
 
 test('hc_subagent stops waiting when the child reports an error', async () => {
   let gets = 0;

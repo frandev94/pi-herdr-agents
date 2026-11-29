@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Type } from 'typebox';
 import {
   loadAgentDefinitions,
@@ -39,8 +40,10 @@ const includeFinishedParam = Type.Optional(
 const childSessionsDir = 'hc-children';
 const reservedLabel = agentLabel.split('=')[0];
 const placementLabels = ['herdr.space', 'herdr.tab'];
-const startAttempts = 3;
-const startWaitSeconds = 30;
+const startBudgetMs = 90_000;
+const startWaitMs = 30_000;
+// The shortest gap between two hc wait calls, in case hc wait keeps returning at once.
+const startPaceMs = 1_000;
 const delegationGuideline =
   'Do not wait for a child with sleep, hc wait, or repeated hc_agents or hc_read calls. Continue with independent work or end your turn. The child’s report arrives as a follow-up after your run ends and starts your next turn when you are idle.';
 const delegationNext =
@@ -232,7 +235,13 @@ export function registerHcTools(
     return ['--label', `herdr.space=${space}`, '--label', `herdr.tab=${tabId}`];
   }
 
-  async function startTask(hc: HcClient, child: string, message: string, signal?: AbortSignal) {
+  async function startTask(
+    hc: HcClient,
+    child: string,
+    message: string,
+    signal?: AbortSignal,
+    known?: Terminal,
+  ) {
     const task = [
       `Task from your HC parent ${address}:`,
       message,
@@ -242,17 +251,45 @@ export function registerHcTools(
 
     // Pi can take longer than one wait to start. Until hc types the task, nothing has reached the
     // child, so waiting again cannot deliver it twice.
+    const deadline = performance.now() + startBudgetMs;
+    const pace = async (since: number) => {
+      const pause = Math.min(since + startPaceMs, deadline) - performance.now();
+      if (pause > 0) await delay(pause, undefined, { signal });
+    };
+    // After /new, a wait could follow the previous session's turn, so an idle snapshot goes first.
+    let ready =
+      known?.state === 'live' && known.status?.app === 'pi' && known.status.state === 'idle'
+        ? known
+        : undefined;
     let terminal: ReturnType<typeof summarizeTerminal> | undefined;
-    for (let attempt = 1; attempt <= startAttempts; attempt++) {
+    let attempts = 0;
+    for (let remaining = startBudgetMs; remaining > 0; remaining = deadline - performance.now()) {
+      const began = performance.now();
       let current: Terminal;
       try {
-        await hc.command('wait', ['--timeout', String(startWaitSeconds), '--', child], 40_000);
-        current = await hc.get(child);
+        if (ready) {
+          current = ready;
+          ready = undefined;
+        } else {
+          const seconds = Math.ceil(Math.min(startWaitMs, remaining) / 1_000);
+          const wake = await hc.command<{ reason?: string } | null>(
+            'wait',
+            ['--timeout', String(seconds), '--', child],
+            seconds * 1_000 + 10_000,
+          );
+          // Someone typed into this terminal. That says nothing about the child.
+          if (wake?.reason === 'message') {
+            await pace(began);
+            continue;
+          }
+          current = await hc.get(child);
+        }
       } catch (error) {
         if (signal?.aborted) throw error;
         return { terminal, first_message: { sent: false, reason: String(error) } };
       }
 
+      attempts++;
       terminal = summarizeTerminal(current);
       const state = current.status?.state;
       if (current.state !== 'live' || ['blocked', 'error', 'done'].includes(state ?? '')) {
@@ -266,12 +303,12 @@ export function registerHcTools(
       }
       if (state !== 'idle' || current.status?.app !== 'pi') {
         // hc wait may return at once while Pi has not reported a status yet.
-        await new Promise((done) => setTimeout(done, 1_000));
+        await pace(began);
         continue;
       }
       try {
         const delivery = await hc.send(current, task);
-        return { terminal, first_message: { sent: true, attempts: attempt, ...delivery } };
+        return { terminal, first_message: { sent: true, attempts, ...delivery } };
       } catch (error) {
         if (signal?.aborted) throw error;
         // The status changed before hc typed anything, so the task can wait for the next idle.
@@ -283,7 +320,7 @@ export function registerHcTools(
       terminal,
       first_message: {
         sent: false,
-        reason: `Pi did not reach idle in ${startAttempts * startWaitSeconds} seconds. Inspect the terminal with hc_read before sending the task.`,
+        reason: `Pi did not reach idle in ${startBudgetMs / 1_000} seconds${terminal?.status ? `; its last status was ${terminal.status}` : ''}. Inspect the terminal with hc_read before sending the task.`,
       },
     };
   }
@@ -482,10 +519,11 @@ export function registerHcTools(
       // hc send wraps text in a message tag, which Pi would not treat as a command. Keys reach
       // the editor as typed.
       await hc.command('keys', ['--', child.address, '/', 'n', 'e', 'w', 'enter']);
-      let renewed = false;
+      let renewed: Terminal | undefined;
       for (let attempt = 0; !renewed && attempt < 100; attempt++) {
-        await new Promise((done) => setTimeout(done, 100));
-        renewed = (await hc.get(child.address)).labels?.[sessionLabelKey] !== session;
+        await delay(100, undefined, { signal });
+        const next = await hc.get(child.address);
+        if (next.labels?.[sessionLabelKey] !== session) renewed = next;
       }
       if (!renewed) {
         return result({
@@ -498,7 +536,7 @@ export function registerHcTools(
           next: delegationNext,
         });
       }
-      const started = await startTask(hc, child.address, message, signal);
+      const started = await startTask(hc, child.address, message, signal, renewed);
       return result({
         ...started,
         terminal: started.terminal ?? summarizeTerminal(current),
