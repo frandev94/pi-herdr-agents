@@ -151,13 +151,13 @@ export function registerHcTools(
 ) {
   const client = (signal?: AbortSignal) => new HcClient(pi.exec.bind(pi), signal);
   let sharedLaunch = Promise.resolve();
-  // Other machines know this one by its core ID, so messages to them carry it.
-  let coreId: Promise<string> | undefined;
-  const globalAddress = (hc: HcClient) =>
-    (coreId ??= hc.coreId().catch((error) => {
-      coreId = undefined;
+  // Use this core’s ID for replies and its name as a display fallback on other machines.
+  let senderCore: ReturnType<HcClient['core']> | undefined;
+  const getSenderCore = (hc: HcClient) =>
+    (senderCore ??= hc.core().catch((error) => {
+      senderCore = undefined;
       throw error;
-    })).then((id) => `${id}/${address}`);
+    }));
 
   function checkScope(agent: string | undefined) {
     const scope = getScope?.();
@@ -535,10 +535,12 @@ export function registerHcTools(
       const hc = client(signal);
       const family = await hc.family(address);
       const recipient = await related(hc, family, target);
-      const sender = recipient.address.includes('/') ? await globalAddress(hc) : address;
+      const core = recipient.address.includes('/') ? await getSenderCore(hc) : undefined;
+      const sender = core ? `${core.id}/${address}` : address;
       try {
         return result(
           await sendWithMailbox(hc, recipient.address, sender, body, {
+            fromMachine: core?.name,
             root: inboxRoot,
             signal,
             writeRemote,

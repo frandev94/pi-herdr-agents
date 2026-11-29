@@ -22,6 +22,8 @@ import {
 
 const coreId = 'a'.repeat(32);
 const sender = 't1';
+const remoteCoreId = '1234567890abcdef'.repeat(2);
+const remoteSender = `${remoteCoreId}/t8`;
 const widgetColors = { dim: 90, accent: 36, warning: 33 };
 type SetWidgetArgs = Parameters<ExtensionUIContext['setWidget']>;
 type WidgetFactory = NonNullable<SetWidgetArgs[1]>;
@@ -43,6 +45,9 @@ function load(root: string) {
   const labels: string[] = [];
   let statusReads = 0;
   let statusTimesOut = false;
+  let machines: { id: string; name: string }[] = [];
+  let machineLookup: 'success' | 'failure' | 'timeout' = 'success';
+  let machineReads = 0;
   let idle = false;
   let pendingInput = false;
   let statusGate: Promise<void> | undefined;
@@ -95,6 +100,21 @@ function load(root: string) {
         break;
       case 'server':
         data = { core: { id: coreId } };
+        break;
+      case 'machine':
+        expect(args).toEqual(['machine', '--json', 'ls']);
+        expect(options?.timeout).toBe(5_000);
+        machineReads++;
+        if (machineLookup !== 'success') {
+          return {
+            stdout: '',
+            stderr: '',
+            code: 1,
+            killed: machineLookup === 'timeout',
+            truncated: false,
+          };
+        }
+        data = { machines };
         break;
       case 'label':
         labels.push(...args.slice(4));
@@ -155,11 +175,34 @@ function load(root: string) {
       return line === undefined ? undefined : stripTerminalSequences(line);
     },
     statusReads: () => statusReads,
+    machineReads: () => machineReads,
+    setMachines: (value: typeof machines) => {
+      machines = value;
+    },
+    setMachineLookup: (value: typeof machineLookup) => {
+      machineLookup = value;
+    },
     setStatusTimeout: (value: boolean) => {
       statusTimesOut = value;
     },
     queue: (body: string, from = 't6') =>
       sendWithMailbox(hc, terminal.address, from, body, { root }),
+    receive: async (from: string, fromMachine?: string) => {
+      const id = randomUUID();
+      const sentAt = Date.now();
+      await writeFile(
+        join(dir, `${sentAt.toFixed(3)}-${id}.json`),
+        JSON.stringify({
+          id,
+          from,
+          fromMachine,
+          mode: 'followUp',
+          body: `HC agent message from ${from}:\n\nRemote report`,
+          sentAt,
+        }),
+      );
+      return id;
+    },
     emit,
     boundary: (name = 'turn_end', event = {}) =>
       emit(name, {
@@ -205,6 +248,126 @@ function draft(id: string, from: string, body: string): CustomMessageEntryDraft 
     details: { hcMessageId: id, from, mode: from === sender ? 'steer' : 'followUp' },
   };
 }
+
+test.each<{
+  case: string;
+  name?: string;
+  fromMachine?: string;
+  lookup?: 'failure' | 'timeout' | 'success';
+  label: string;
+}>([
+  {
+    case: 'recipient alias',
+    name: 'local.alias',
+    fromMachine: 'sender-host',
+    label: 'local.alias',
+  },
+  { case: 'sender name', fromMachine: 'sender-host', label: 'sender-host' },
+  { case: 'old mail', label: '12345678' },
+  { case: 'invalid sender name', fromMachine: 'sender-host\n', label: '12345678' },
+  {
+    case: 'control characters',
+    name: 'local\x1b[31m',
+    fromMachine: 'sender-host',
+    label: 'sender-host',
+  },
+  { case: 'lookup failure', lookup: 'failure', fromMachine: 'sender-host', label: 'sender-host' },
+  { case: 'lookup timeout', lookup: 'timeout', label: '12345678' },
+])(
+  'remote sender uses the expected label with $case',
+  async ({ name, fromMachine, lookup = 'success', label }) => {
+    await withMailbox(
+      async ({ boundary, receive, setMachines, setMachineLookup, machineReads }) => {
+        if (name) setMachines([{ id: remoteCoreId, name }]);
+        setMachineLookup(lookup);
+        const id = await receive(remoteSender, fromMachine);
+        const entry = draft(id, remoteSender, 'Remote report');
+        expect(await boundary('agent_before_settle')).toEqual({
+          entries: [
+            {
+              ...entry,
+              details: {
+                hcMessageId: id,
+                from: remoteSender,
+                mode: 'followUp',
+                fromLabel: `${label}/t8`,
+              },
+            },
+          ],
+          continue: true,
+        });
+        expect(machineReads()).toBe(1);
+      },
+    );
+  },
+);
+
+test('machine names are cached and refreshed on a miss after a minute', async () => {
+  const now = Date.now();
+  const clock = spyOn(Date, 'now').mockReturnValue(now);
+  try {
+    await withMailbox(
+      async ({
+        boundary,
+        commit,
+        emit,
+        machineReads,
+        receive,
+        setIdle,
+        setMachines,
+        submissions,
+      }) => {
+        const otherId = 'c'.repeat(32);
+        const otherSender = `${otherId}/t9`;
+        setMachines([{ id: remoteCoreId, name: 'local-alias' }]);
+        for (const from of [remoteSender, otherSender]) {
+          const id = await receive(from, 'sender-host');
+          const entry = draft(id, from, 'Remote report');
+          const fromLabel = from === remoteSender ? 'local-alias/t8' : 'sender-host/t9';
+          expect(await boundary('agent_before_settle')).toEqual({
+            entries: [
+              { ...entry, details: { hcMessageId: id, from, mode: 'followUp', fromLabel } },
+            ],
+            continue: true,
+          });
+          commit(entry);
+        }
+        expect(machineReads()).toBe(1);
+        clock.mockReturnValue(now + 60_000);
+        setMachines([{ id: otherId, name: 'new-alias' }]);
+        const cachedId = await receive(remoteSender);
+        const cached = draft(cachedId, remoteSender, 'Remote report');
+        expect(await boundary('agent_before_settle')).toMatchObject({
+          entries: [{ details: { hcMessageId: cachedId, fromLabel: 'local-alias/t8' } }],
+        });
+        expect(machineReads()).toBe(1);
+        commit(cached);
+        const id = await receive(otherSender, 'sender-host');
+        setIdle(true);
+        await emit('agent_settled', { aborted: false });
+        expect(machineReads()).toBe(2);
+        expect(submissions).toEqual([
+          [
+            {
+              customType: hcMessageType,
+              content: draft(id, otherSender, 'Remote report').content,
+              display: true,
+              details: {
+                hcMessageIds: [id],
+                hcMessages: [
+                  { id, from: otherSender, mode: 'followUp', fromLabel: 'new-alias/t9' },
+                ],
+              },
+            },
+            { triggerTurn: true, deliverAs: 'followUp' },
+          ],
+        ]);
+      },
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
 
 test('the inbox widget mounts once, updates in place, and clears when empty', async () => {
   await withMailbox(

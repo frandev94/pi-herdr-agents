@@ -521,6 +521,7 @@ async function readMail(dir: string, expected: object) {
   expect(sentAt).toBeNumber();
   expect(files[0]).toBe(`${sentAt.toFixed(3)}-${id}.json`);
   expect(mail).toMatchObject(expected);
+  expect(mail).not.toHaveProperty('fromMachine');
   return id;
 }
 
@@ -821,9 +822,17 @@ test.each([
     const suffix = `.pi/herdr-inbox/${mailboxCoreId}/t3-123`;
     const mailboxPath = `${home}/${suffix}`;
     let machines = [{ name: 'm5', id: mailboxCoreId }];
+    let serverReads = 0;
     const writes: {
       args: string[];
-      data: { id: string; sentAt: number; body: string; from: string; mode: string };
+      data: {
+        id: string;
+        sentAt: number;
+        body: string;
+        from: string;
+        fromMachine?: string;
+        mode: string;
+      };
     }[] = [];
     const labels: Record<string, string> = inboxLabels(mailboxPath);
     const invoke = register(
@@ -851,6 +860,7 @@ test.each([
             });
           case 'server':
             expect(args).toEqual(['server', '--json', 'status']);
+            serverReads++;
             return stdout({ core: { id: senderCoreId, name: 'm4' } });
           case 'machine':
             expect(args).toEqual(['machine', '--json', 'ls']);
@@ -885,6 +895,7 @@ test.each([
     expect(data).toEqual({
       id: expect.any(String),
       from: `${senderCoreId}/t2`,
+      fromMachine: 'm4',
       mode: 'followUp',
       body: `HC agent message from ${senderCoreId}/t2:\n\nRemote report`,
       sentAt: expect.any(Number),
@@ -929,6 +940,7 @@ test.each([
       invoke('hc_send', { target: remotePeer.address, message: 'Recipient on v0.10.0' }),
     ).rejects.toThrow('must upgrade pi-herdr-agents');
     expect(writes).toHaveLength(1);
+    expect(serverReads).toBe(1);
   },
 );
 

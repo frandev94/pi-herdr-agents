@@ -12,7 +12,14 @@ import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { HcClient, HcTimeoutError, type Terminal } from './hc-client.ts';
-import { hcSender, messagePrefix, renderHcMessage, type HcMessageMode } from './hc-inbox.ts';
+import {
+  globalSenderPattern,
+  hcSender,
+  isMachineName,
+  messagePrefix,
+  renderHcMessage,
+  type HcMessageMode,
+} from './hc-inbox.ts';
 
 export const inboxLabelKey = 'pi-herdr-agents.inbox';
 export const inboxPathLabelKey = 'pi-herdr-agents.inbox-path';
@@ -26,12 +33,14 @@ const filePattern =
   /^\d+\.\d{3}-([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.(json|steer|message)$/;
 const scanInterval = 2_000;
 const statusTimeout = 5_000;
+const machineRefreshInterval = 60_000;
 const maxStatusDelay = 30_000;
 const staleTempAge = 10 * 60_000;
 
 interface Mail {
   id: string;
   from: string;
+  fromMachine?: string;
   mode: HcMessageMode;
   body: string;
   sentAt: number;
@@ -77,10 +86,12 @@ export async function sendWithMailbox(
   from: string,
   message: string,
   {
+    fromMachine,
     root = inboxRoot,
     signal,
     writeRemote = writeRemoteFile,
   }: {
+    fromMachine?: string;
     root?: string;
     signal?: AbortSignal;
     writeRemote?: RemoteMailboxWriter;
@@ -134,6 +145,7 @@ export async function sendWithMailbox(
   const json = JSON.stringify({
     id,
     from,
+    fromMachine: machine && isMachineName(fromMachine) ? fromMachine : undefined,
     mode: terminal.parent === from ? 'steer' : 'followUp',
     body: `${messagePrefix} ${from}:\n\n${message}`,
     sentAt,
@@ -225,8 +237,9 @@ async function readMail(
     (mail.mode === 'steer' || mail.mode === 'followUp') &&
     typeof mail.body === 'string' &&
     Number.isFinite(mail.sentAt)
-  )
-    return mail;
+  ) {
+    return { ...mail, fromMachine: isMachineName(mail.fromMachine) ? mail.fromMachine : undefined };
+  }
 }
 
 function messageIds(details: unknown): string[] {
@@ -281,6 +294,38 @@ export function registerHcMailbox(
     let checkStatusAfter = 0;
     let lastStatusBlocked = false;
     const inFlight = new Map<string, number>();
+    let machineNames = new Map<string, string>();
+    let refreshMachinesAfter = 0;
+
+    const refreshMachineNames = async (batch: PendingMail[]) => {
+      const now = Date.now();
+      if (
+        now < refreshMachinesAfter ||
+        !batch.some(({ from }) => {
+          const id = globalSenderPattern.exec(from)?.[1];
+          return id && !machineNames.has(id.toLowerCase());
+        })
+      )
+        return;
+      refreshMachinesAfter = now + machineRefreshInterval;
+      try {
+        const machines = await hc.machines(statusTimeout);
+        machineNames = new Map(
+          machines
+            .filter(({ name }) => isMachineName(name))
+            .map(({ id, name }) => [id.toLowerCase(), name]),
+        );
+      } catch {
+        // A name is optional. Keep cached names and fall back for unknown senders.
+      }
+    };
+    const senderDetails = ({ from, fromMachine, mode }: PendingMail) => {
+      const remote = globalSenderPattern.exec(from);
+      if (!remote) return { from, mode };
+      const id = remote[1]!;
+      const machineName = machineNames.get(id.toLowerCase()) ?? fromMachine ?? id.slice(0, 8);
+      return { from, mode, fromLabel: `${machineName}/${remote[2]}` };
+    };
 
     let pendingCount = 0;
     let shownState: 'paused' | 'blocked' | 'pending' | undefined;
@@ -392,6 +437,8 @@ export function registerHcMailbox(
           const followUps = boundary?.type === 'turn_end' ? [] : available('followUp');
           const batch = boundary ? [...steers, ...followUps] : steers.length ? steers : followUps;
           if (!batch.length) return;
+          await refreshMachineNames(batch);
+          if (!eligible()) return;
           const current = await hc.get(address, statusTimeout).catch((error: unknown) => {
             if (!(error instanceof HcTimeoutError)) throw error;
             return undefined;
@@ -429,7 +476,7 @@ export function registerHcMailbox(
                   customType: hcMessageType,
                   content: formatReport(mail),
                   display: true,
-                  details: { hcMessageId: mail.id, from: mail.from, mode: mail.mode },
+                  details: { hcMessageId: mail.id, ...senderDetails(mail) },
                 })),
               ],
               continue: true,
@@ -442,7 +489,7 @@ export function registerHcMailbox(
               display: true,
               details: {
                 hcMessageIds: batch.map((mail) => mail.id),
-                hcMessages: batch.map(({ id, from, mode }) => ({ id, from, mode })),
+                hcMessages: batch.map((mail) => ({ id: mail.id, ...senderDetails(mail) })),
               },
             },
             { triggerTurn: true, deliverAs: batch[0]!.mode },

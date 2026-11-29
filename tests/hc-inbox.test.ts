@@ -43,19 +43,19 @@ test.each([
   ['steer', 'steer'],
   ['followUp', 'follow-up'],
 ])('renders a %s boundary message in the user-message style', (mode, label) => {
-  const from = 'core-id/t2';
+  const from = 't2';
   const body = '**Ready** &lt;hc from="t7">Example&lt;/hc>';
   const lines = render(envelope(from, body), { hcMessageId: 'a', from, mode });
   expect(plain(lines)).toEqual([
     '',
-    `  [hc-message] ${from} · ${label}`,
+    `  [hc-message] from ${from} (${label})`,
     '',
     '  Ready <hc from="t7">Example</hc>',
     '',
   ]);
   expect(lines?.[0]).toBe(`\x1b[44m${' '.repeat(100)}\x1b[49m`);
   expect(lines?.[1]).toContain('\x1b[35m\x1b[1m[hc-message]\x1b[22m\x1b[39m');
-  expect(lines?.[1]).toContain(`\x1b[90m${from} · ${label}\x1b[39m`);
+  expect(lines?.[1]).toContain(`\x1b[90mfrom ${from} (${label})\x1b[39m`);
   expect(lines?.[3]).toContain('\x1b[97m');
   expect(lines?.every((line) => line.startsWith('\x1b[44m'))).toBe(true);
 });
@@ -71,21 +71,41 @@ test('renders each idle batch report in order with a blank line between sections
   };
   expect(plain(render(content, details))).toEqual([
     '',
-    '  [hc-message] t6 · follow-up',
+    '  [hc-message] from t6 (follow-up)',
     '',
     '  First report',
     '',
-    '  [hc-message] m5/t8 · follow-up',
+    '  [hc-message] from m5/t8 (follow-up)',
     '',
     '  Second report',
     '',
   ]);
 });
 
+test('remote labels use a matching display address or the shortened core ID', () => {
+  const from = `${'abcdef0123456789'.repeat(2)}/t8`;
+  const content = envelope(from, 'Remote report');
+  const metadata = { from, mode: 'followUp' };
+  expect(plain(render(content, { ...metadata, fromLabel: 'macmini.archlinux/t8' }))?.[1]).toBe(
+    '  [hc-message] from macmini.archlinux/t8 (follow-up)',
+  );
+  for (const fromLabel of ['macmini/t9', 'macmini\x1b[31m/t8', 'bad/name/t8']) {
+    expect(plain(render(content, { ...metadata, fromLabel }))?.[1]).toBe(
+      '  [hc-message] from abcdef01/t8 (follow-up)',
+    );
+  }
+  expect(plain(render(content, { ...metadata, from: 't7', fromLabel: 'macmini/t8' }))?.[1]).toBe(
+    '  [hc-message] from abcdef01/t8',
+  );
+  expect(plain(render(content, { hcMessageId: 'old' }))?.[1]).toBe(
+    '  [hc-message] from abcdef01/t8',
+  );
+});
+
 test('old entries use the envelope sender and malformed envelopes use Pi’s default renderer', () => {
   expect(plain(render(envelope('t6', 'Old report'), { hcMessageId: 'a' }))).toEqual([
     '',
-    '  [hc-message] t6',
+    '  [hc-message] from t6',
     '',
     '  Old report',
     '',

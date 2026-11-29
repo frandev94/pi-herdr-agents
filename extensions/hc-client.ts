@@ -103,18 +103,29 @@ export class HcClient {
     return this.command<Terminal>('get', ['--', address], timeout);
   }
 
-  async coreId() {
-    const { core } = await this.command<{ core: { id: string } }>('server', ['status']);
+  async core() {
+    const { core } = await this.command<{ core: { id: string; name?: string } }>('server', [
+      'status',
+    ]);
     if (!/^[a-f0-9]{32}$/.test(core.id)) throw new Error('Herdr Core returned an invalid ID.');
-    return core.id;
+    return core;
   }
 
-  async machineCoreId(prefix: string) {
+  async coreId() {
+    return (await this.core()).id;
+  }
+
+  async machines(timeout?: number) {
     const { machines } = await this.command<{ machines: { name: string; id: string }[] }>(
       'machine',
       ['ls'],
+      timeout,
     );
-    return machines.find(({ name, id }) => name === prefix || id === prefix)?.id;
+    return machines;
+  }
+
+  async machineCoreId(prefix: string) {
+    return (await this.machines()).find(({ name, id }) => name === prefix || id === prefix)?.id;
   }
 
   run(args: string[]) {

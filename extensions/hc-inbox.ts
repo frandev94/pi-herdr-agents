@@ -3,6 +3,12 @@ import { Container, Markdown, Text } from '@earendil-works/pi-tui';
 
 export const messagePrefix = 'HC agent message from';
 export type HcMessageMode = 'steer' | 'followUp';
+export const globalSenderPattern = /^([a-f0-9]{32})\/([a-z0-9_-]+)$/i;
+const machineNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+
+export function isMachineName(name: unknown): name is string {
+  return typeof name === 'string' && machineNamePattern.exec(name)?.[0] === name;
+}
 
 /**
  * Read the sender from a v0.10.0 inbox file. When present, Herdr's message envelope
@@ -37,7 +43,19 @@ function parseReports(content: string) {
 
 interface ReportMetadata {
   from?: string;
+  fromLabel?: string;
   mode?: HcMessageMode;
+}
+
+function displaySender(from: string, fromLabel: unknown) {
+  const remote = globalSenderPattern.exec(from);
+  if (!remote) return from;
+  const suffix = `/${remote[2]}`;
+  const machine =
+    typeof fromLabel === 'string' && fromLabel.endsWith(suffix)
+      ? fromLabel.slice(0, -suffix.length)
+      : undefined;
+  return `${isMachineName(machine) ? machine : remote[1]!.slice(0, 8)}${suffix}`;
 }
 
 export const renderHcMessage: MessageRenderer = ({ content, details }, { outputPad }, theme) => {
@@ -56,11 +74,13 @@ export const renderHcMessage: MessageRenderer = ({ content, details }, { outputP
   const component = new Container();
   const label = theme.fg('customMessageLabel', theme.bold('[hc-message]'));
   for (const [index, { from, body }] of reports.entries()) {
-    const entry = sectionMetadata[index];
-    const mode = entry?.from === from ? entry.mode : undefined;
+    const metadata = sectionMetadata[index];
+    const entry = metadata?.from === from ? metadata : undefined;
+    const sender = displaySender(from, entry?.fromLabel);
     // Older session entries record the sender in the envelope and omit the delivery mode.
-    const suffix = mode === 'steer' ? ' · steer' : mode === 'followUp' ? ' · follow-up' : '';
-    const heading = `${label} ${theme.fg('dim', `${from}${suffix}`)}`;
+    const suffix =
+      entry?.mode === 'steer' ? ' (steer)' : entry?.mode === 'followUp' ? ' (follow-up)' : '';
+    const heading = `${label} ${theme.fg('dim', `from ${sender}${suffix}`)}`;
     component.addChild(new Text(index === 0 ? `\n${heading}` : heading, outputPad, 0, background));
     component.addChild(
       new Markdown(
