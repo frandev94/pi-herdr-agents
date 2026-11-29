@@ -1,4 +1,5 @@
 import { sessionFileLabelKey, sessionLabelKey, type HcClient, type Terminal } from './hc-client.ts';
+import { hcMessageType } from './hc-mailbox.ts';
 
 const maxMessageLength = 4_000;
 const firstWindow = 100;
@@ -16,6 +17,8 @@ interface Entry {
   parentId?: string | null;
   timestamp?: string;
   message?: { role?: string; content?: unknown };
+  customType?: string;
+  content?: unknown;
 }
 
 export interface TranscriptMessage {
@@ -35,8 +38,13 @@ function parse(line: string): Entry | undefined {
 }
 
 function toMessage(entry: Entry): TranscriptMessage | undefined {
-  const { role, content } = entry.message ?? {};
-  if (entry.type !== 'message' || (role !== 'user' && role !== 'assistant')) return undefined;
+  const { role, content } =
+    entry.type === 'custom_message' && entry.customType === hcMessageType
+      ? { role: 'user', content: entry.content }
+      : entry.type === 'message'
+        ? (entry.message ?? {})
+        : {};
+  if (role !== 'user' && role !== 'assistant') return undefined;
   const text = (
     typeof content === 'string'
       ? content

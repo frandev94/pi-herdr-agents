@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Queue every `hc_send` on the recipient's machine, including cross-machine peers. A successful send returns the target, queue confirmation, and message ID.
+- Give queued user input priority and pause mailbox delivery during dialogs. Deliver parent messages at turn boundaries and other messages before the run settles. Acknowledge each message after Pi commits its session entry so Esc leaves undelivered mail available.
+- Breaking change. All `hc_send` recipients must upgrade to this version of pi-herdr-agents. Cross-machine sends require `hc file write --on`.
+
 ## 0.10.0
 
 - Queue `hc_send` messages for blocked local recipients, including children, siblings, and peers.

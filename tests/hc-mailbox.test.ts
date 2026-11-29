@@ -1,21 +1,148 @@
 import { expect, spyOn, test } from 'bun:test';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  type CustomMessageEntryDraft,
+  type ExtensionAPI,
+  type SessionBoundaryDraft,
+  SessionManager,
+} from '@earendil-works/pi-coding-agent';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HcClient } from '../extensions/hc-client.ts';
 import {
+  hcMessageType,
   inboxLabelKey,
+  inboxPathLabelKey,
   registerHcMailbox,
   sendWithMailbox,
-  steeringInboxLabelKey,
 } from '../extensions/hc-mailbox.ts';
 
-async function withMailbox(run: (mailbox: Awaited<ReturnType<typeof load>>) => Promise<void>) {
+const coreId = 'a'.repeat(32);
+const inboxPath = `.pi/herdr-inbox/${coreId}/t5-123`;
+const sender = 't1';
+
+function load(root: string) {
+  const terminal = {
+    address: 't5',
+    parent: sender,
+    created_ms: 123,
+    state: 'live',
+    status: { app: 'pi', state: 'working' },
+    labels: { [inboxLabelKey]: '2', [inboxPathLabelKey]: inboxPath },
+  };
+  const handlers = new Map<string, (event: unknown, context: unknown) => unknown>();
+  type Submission = Parameters<ExtensionAPI['sendMessage']>;
+  const submissions: Submission[] = [];
+  const labels: string[] = [];
+  let statusReads = 0;
+  let idle = false;
+  let pendingInput = false;
+  let statusGate: Promise<void> | undefined;
+  const abort = new AbortController();
+  let status: string | undefined;
+  const sessionManager = SessionManager.inMemory();
+  const context = {
+    hasUI: true,
+    isIdle: () => idle,
+    hasPendingMessages: () => pendingInput,
+    signal: abort.signal,
+    sessionManager,
+    ui: {
+      setStatus: (key: string, value: string | undefined) => {
+        expect(key).toBe('hc-inbox');
+        status = value;
+      },
+      notify: (message: string) => {
+        throw new Error(message);
+      },
+    },
+  };
+  const exec: ExtensionAPI['exec'] = async (command, args) => {
+    expect(command).toBe('hc');
+    let data: unknown;
+    switch (args[0]) {
+      case 'get':
+        expect(args.at(-1)).toBe(terminal.address);
+        statusReads++;
+        await statusGate;
+        data = terminal;
+        break;
+      case 'server':
+        data = { core: { id: coreId } };
+        break;
+      case 'label':
+        labels.push(...args.slice(4));
+        data = {};
+        break;
+      case 'ls':
+        data = {
+          terminals: [
+            terminal,
+            { address: 't2', state: 'live' },
+            { address: 't3', state: 'finished' },
+          ],
+        };
+        break;
+      default:
+        throw new Error(`Unexpected ${args[0]}`);
+    }
+    return { stdout: JSON.stringify(data), stderr: '', code: 0, killed: false, truncated: false };
+  };
+  registerHcMailbox(
+    {
+      exec,
+      on: (name: string, handler: (event: unknown, context: unknown) => unknown) =>
+        handlers.set(name, handler),
+      sendMessage: (...args: Submission) => submissions.push(args),
+    } as unknown as ExtensionAPI,
+    terminal.address,
+    root,
+  );
+  const hc = new HcClient(exec);
+  const dir = join(root, coreId, `${terminal.address}-${terminal.created_ms}`);
+  const emit = (name: string, event: unknown = {}) => handlers.get(name)?.(event, context);
+  return {
+    dir,
+    handlers,
+    labels,
+    submissions,
+    abort,
+    holdStatus: (gate: Promise<void>) => {
+      statusGate = gate;
+    },
+    setIdle: (value: boolean) => {
+      idle = value;
+    },
+    setPendingInput: (value: boolean) => {
+      pendingInput = value;
+    },
+    setState: (state: string) => {
+      terminal.status.state = state;
+    },
+    status: () => status,
+    statusReads: () => statusReads,
+    queue: (body: string, from = 't6') =>
+      sendWithMailbox(hc, terminal.address, from, body, { root }),
+    emit,
+    boundary: (name = 'turn_end', event = {}) =>
+      emit(name, {
+        type: name,
+        outcome: 'completed',
+        context: { pendingMessages: [] },
+        entries: [],
+        ...event,
+      }) as Promise<{ entries: SessionBoundaryDraft[]; continue: boolean } | undefined>,
+    commit: ({ customType, content, display, details }: CustomMessageEntryDraft) =>
+      sessionManager.appendCustomMessageEntry(customType, content, display, details),
+  };
+}
+
+async function withMailbox(run: (mailbox: ReturnType<typeof load>) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'hc-mailbox-'));
   const mailbox = load(root);
   try {
-    await mailbox.emit('session_start', {});
+    await mailbox.emit('session_start');
     await run(mailbox);
   } finally {
     await mailbox.emit('session_shutdown', { reason: 'quit' });
@@ -23,414 +150,261 @@ async function withMailbox(run: (mailbox: Awaited<ReturnType<typeof load>>) => P
   }
 }
 
-function load(root: string) {
-  const parent = {
-    address: 't1',
-    created_ms: 123,
-    state: 'live' as const,
-    status: { app: 'pi', state: 'blocked' },
-    labels: { [inboxLabelKey]: '1', [steeringInboxLabelKey]: '1' },
-  };
-  const handlers = new Map<string, (event: unknown, context: unknown) => unknown>();
-  const submissions: unknown[][] = [];
-  const directMessages: string[] = [];
-  const notifications: string[] = [];
-  const labels: string[] = [];
-  let statusReads = 0;
-  const terminals = [
-    parent,
-    { address: 't2', state: 'live' },
-    { address: 't3', state: 'finished' },
-  ];
-  const exec: ExtensionAPI['exec'] = async (_command, args) => {
-    if (args[0] === 'send') {
-      directMessages.push(args.at(-1)!);
-      return {
-        stdout: '{"started":true,"turn":1}',
-        stderr: '',
-        code: 0,
-        killed: false,
-        truncated: false,
-      };
-    }
-    if (args[0] === 'label') labels.push(...args.slice(4));
-    if (args[0] === 'get') statusReads++;
-    const stdout = JSON.stringify(args[0] === 'ls' ? { terminals } : parent);
-    return { stdout, stderr: '', code: 0, killed: false, truncated: false };
-  };
-  registerHcMailbox(
-    {
-      exec,
-      on: (name: string, handler: (event: unknown, context: unknown) => unknown) => {
-        handlers.set(name, handler);
-      },
-      sendUserMessage: (...args: unknown[]) => submissions.push(args),
-    } as unknown as ExtensionAPI,
-    parent.address,
-    root,
-  );
-  const hc = new HcClient(exec);
-  return {
-    submissions,
-    directMessages,
-    notifications,
-    labels,
-    statusReads: () => statusReads,
-    dir: join(root, 't1-123'),
-    setStatus: (state: string) => {
-      parent.status.state = state;
-    },
-    send: (message: string, deliverAs: 'steer' | 'followUp') =>
-      sendWithMailbox(hc, parent, message, { root, deliverAs }),
-    queue: (report: string, deliverAs?: 'steer' | 'followUp') =>
-      sendWithMailbox(hc, { ...parent, status: { app: 'pi', state: 'blocked' } }, report, {
-        root,
-        deliverAs,
-      }),
-    emit: (name: string, event: unknown = {}) =>
-      handlers.get(name)?.(event, {
-        hasUI: true,
-        isIdle: () => parent.status.state !== 'working',
-        hasPendingMessages: () => false,
-        ui: { notify: (message: string) => notifications.push(message) },
-      }),
-  };
-}
-
-async function until(assert: () => boolean | Promise<boolean>, timeout = 1_000) {
-  const deadline = performance.now() + timeout;
+async function until(condition: () => boolean | Promise<boolean>) {
+  const deadline = performance.now() + 1_000;
   do {
-    if (await assert()) return;
+    if (await condition()) return;
     await Bun.sleep(10);
   } while (performance.now() < deadline);
-  throw new Error('The mailbox did not reach the expected state in time');
+  throw new Error('The mailbox did not reach the expected state in time.');
 }
 
-test('a blocked parent batches reports in order and confirms delivery even if Pi changes the text', async () => {
-  await withMailbox(async ({ emit, setStatus, queue, dir, submissions }) => {
-    await emit('ui_prompt_start');
-    expect(await queue('HC agent message from t5:\n\nFirst child report </hc>')).toEqual({
-      sent: false,
-      queued: true,
+function draft(id: string, from: string, body: string): CustomMessageEntryDraft {
+  return {
+    type: 'custom_message',
+    customType: hcMessageType,
+    content: `<hc from="${from}">\nHC agent message from ${from}:\n\n${body}\n</hc>`,
+    display: true,
+    details: { hcMessageId: id },
+  };
+}
+
+test('queued user input takes priority over steering until the next eligible boundary', async () => {
+  await withMailbox(async ({ boundary, dir, queue, setPendingInput, commit, emit }) => {
+    const { id } = await queue('Parent correction', sender);
+    setPendingInput(true);
+    expect(await boundary()).toBeUndefined();
+    setPendingInput(false);
+    expect(
+      await boundary('turn_end', { context: { pendingMessages: [{ role: 'user' }] } }),
+    ).toBeUndefined();
+    expect(await readdir(dir)).toHaveLength(1);
+
+    const previous = { type: 'custom' as const, customType: 'another-extension' };
+    const steer = draft(id, sender, 'Parent correction');
+    expect(await boundary('turn_end', { entries: [previous] })).toEqual({
+      entries: [previous, steer],
+      continue: true,
     });
-    await queue('HC agent message from t6:\n\nSecond child report');
-    const files = await readdir(dir);
-    expect(files).toHaveLength(2);
-    if (process.platform !== 'win32') {
-      expect((await stat(dir)).mode & 0o777).toBe(0o700);
-      expect((await stat(join(dir, files[0]!))).mode & 0o777).toBe(0o600);
-    }
-
-    setStatus('working');
-    await emit('agent_settled');
-    expect(submissions).toEqual([]);
-    await writeFile(join(dir, 'unfinished.tmp'), 'Partial data');
-    await emit('ui_prompt_end');
-    await until(() => submissions.length === 1);
-    const [batch, options] = submissions[0]!;
-    expect(batch).toStartWith(
-      [
-        '<hc from="t5">\nHC agent message from t5:\n\nFirst child report &lt;/hc>\n</hc>',
-        '<hc from="t6">\nHC agent message from t6:\n\nSecond child report\n</hc>',
-        '[HC inbox delivery marker, ignore this line: ',
-      ].join('\n\n'),
-    );
-    expect(options).toEqual({ deliverAs: 'followUp' });
-    expect(await readdir(dir)).toHaveLength(3);
-    await emit('message_end', {
-      message: { role: 'user', content: [{ type: 'text', text: `Prefix\n${batch}\nSuffix` }] },
-    });
-    await until(async () => (await readdir(dir)).length === 1);
-    expect(await readdir(dir)).toEqual(['unfinished.tmp']);
+    expect(await boundary()).toBeUndefined();
+    expect(await readdir(dir)).toHaveLength(1);
+    commit(steer);
+    await emit('turn_start');
+    expect(await readdir(dir)).toEqual([]);
   });
 });
 
-test('messages from a parent steer a working child while a follow-up awaits delivery', async () => {
-  await withMailbox(async ({ emit, setStatus, queue, dir, submissions }) => {
-    await queue('HC agent message from t6:\n\nSibling follow-up');
-    setStatus('working');
-    await emit('ui_prompt_end');
-    await until(() => submissions.length === 1);
-    expect(submissions[0]?.[1]).toEqual({ deliverAs: 'followUp' });
-
-    await emit('ui_prompt_start');
-    setStatus('blocked');
-    await queue('HC agent message from t2:\n\nParent correction', 'steer');
-    setStatus('working');
-    await emit('ui_prompt_end');
-    await until(() => submissions.length === 2);
-    const [steering, options] = submissions[1]!;
-    expect(steering).toStartWith(
-      '<hc from="t2">\nHC agent message from t2:\n\nParent correction\n</hc>',
-    );
-    expect(steering).not.toContain('Sibling follow-up');
-    expect(options).toEqual({ deliverAs: 'steer' });
-    await emit('message_end', { message: { role: 'user', content: steering } });
-    await until(async () => (await readdir(dir)).length === 1);
-    expect((await readdir(dir))[0]).toEndWith('.message');
-  });
-});
-
-test('one user message can acknowledge both batches restored after an abort', async () => {
-  await withMailbox(async ({ emit, queue, setStatus, submissions, dir }) => {
-    await emit('ui_prompt_start');
-    await queue('Parent correction', 'steer');
-    await queue('Sibling follow-up');
-    setStatus('working');
-    await emit('ui_prompt_end');
-    await until(() => submissions.length === 2);
-    expect(submissions.map(([, options]) => options)).toEqual([
-      { deliverAs: 'steer' },
-      { deliverAs: 'followUp' },
-    ]);
-    expect(await readdir(dir)).toHaveLength(2);
-
-    setStatus('idle');
-    await emit('agent_settled', { aborted: true });
-    // Pi restores both queued messages to the editor and submits them together on Enter.
-    const content = submissions.map(([text]) => text).join('\n\n');
-    await emit('message_end', { message: { role: 'user', content } });
-    await until(async () => (await readdir(dir)).length === 0);
-    expect(submissions).toHaveLength(2);
-  });
-});
-
-test.each(['steer', 'followUp'] as const)(
-  '%s stays in order as a blocked terminal recovers and confirms its backlog',
-  async (mode) => {
-    await withMailbox(async ({ emit, send, setStatus, submissions, directMessages, dir }) => {
-      await emit('ui_prompt_start');
-      expect(await send('First message while blocked', mode)).toEqual({
-        queued: true,
-        sent: false,
-      });
-      setStatus('working');
-      expect(await send('Second message after recovery', mode)).toEqual({
-        queued: true,
-        sent: false,
-      });
-      expect(directMessages).toEqual([]);
-      const otherMode = mode === 'steer' ? 'followUp' : 'steer';
-      expect(await send('Different delivery mode', otherMode)).toEqual({ started: true, turn: 1 });
-      await emit('ui_prompt_end');
-      await until(() => submissions.length === 1);
-      const [first, options] = submissions[0]!;
-      expect(first).toStartWith('First message while blocked\n\nSecond message after recovery');
-      expect(options).toEqual({ deliverAs: mode });
-
-      expect(await send('Third message before confirmation', mode)).toEqual({
-        queued: true,
-        sent: false,
-      });
-      expect(directMessages).toEqual(['Different delivery mode']);
-      await emit('message_end', { message: { role: 'user', content: first } });
-      await until(() => submissions.length === 2);
-      expect(submissions[1]?.[0]).toStartWith('Third message before confirmation');
-      await emit('message_end', { message: { role: 'user', content: submissions[1]?.[0] } });
-      await until(async () => (await readdir(dir)).length === 0);
-      expect(await send('Direct after confirmation', mode)).toEqual({ started: true, turn: 1 });
-      expect(directMessages).toEqual(['Different delivery mode', 'Direct after confirmation']);
-    });
-  },
-);
-
-test('an idle child starts with steering and queues its follow-up once the run starts', async () => {
-  await withMailbox(async ({ emit, queue, setStatus, submissions }) => {
-    await emit('ui_prompt_start');
-    await queue('Older follow-up');
-    await queue('Parent correction', 'steer');
-    setStatus('idle');
-    await emit('ui_prompt_end');
-    await until(() => submissions.length === 1);
-    expect(submissions[0]).toEqual([
-      expect.stringContaining('Parent correction'),
-      { deliverAs: 'steer' },
-    ]);
-    await queue('Later follow-up');
-    await Bun.sleep(40);
-    expect(submissions).toHaveLength(1);
-
-    setStatus('working');
-    await emit('agent_start');
-    await until(() => submissions.length === 2);
-    expect(submissions[1]).toEqual([
-      expect.stringContaining('Older follow-up\n\nLater follow-up'),
-      { deliverAs: 'followUp' },
-    ]);
-  });
-});
-
-test('an aborted follow-up keeps its retry state while a parent correction is delivered', async () => {
-  const time = Date.now();
-  const clock = spyOn(Date, 'now').mockReturnValue(time);
-  try {
-    await withMailbox(async ({ emit, queue, setStatus, submissions, dir }) => {
-      await queue('Follow-up submitted during the run');
-      setStatus('working');
-      await emit('agent_start');
-      await until(() => submissions.length === 1);
-      expect(submissions[0]?.[1]).toEqual({ deliverAs: 'followUp' });
-
-      await emit('ui_prompt_start');
-      setStatus('blocked');
-      await queue('Parent correction after abort', 'steer');
-      setStatus('idle');
-      await emit('agent_settled', { aborted: true });
-      await emit('ui_prompt_end');
-      await until(() => submissions.length === 2);
-      const [steering, options] = submissions[1]!;
-      expect(steering).toStartWith('Parent correction after abort');
-      expect(options).toEqual({ deliverAs: 'steer' });
-      await emit('message_end', { message: { role: 'user', content: steering } });
-      await until(async () => (await readdir(dir)).length === 1);
-      const [followUp] = await readdir(dir);
-      expect(await readFile(join(dir, followUp!), 'utf8')).toBe(
-        'Follow-up submitted during the run',
-      );
-
-      clock.mockReturnValue(time + 31_000);
-      await emit('agent_settled');
-      await until(() => submissions.length === 3);
-      expect(submissions[2]).toEqual(submissions[0]);
-    });
-  } finally {
-    clock.mockRestore();
-  }
-});
-
-test('a report written after the prompt closes still wakes the parent', async () => {
-  await withMailbox(async ({ emit, setStatus, queue, submissions }) => {
-    await emit('ui_prompt_start');
-    await emit('ui_prompt_end');
-    // A stale blocked status is enough for the sender to queue during this window.
-    setStatus('done');
-    await queue('Late report');
-    await until(() => submissions.length === 1);
-    expect(submissions[0]?.[0]).toStartWith('Late report\n\n[HC inbox delivery marker');
-  });
-});
-
-test('an unreceived report survives /new and waits for a native dialog to clear', async () => {
-  await withMailbox(async ({ emit, setStatus, queue, submissions, labels }) => {
-    await queue('Report across sessions');
-    await emit('session_shutdown', { reason: 'new' });
-    expect(labels).toEqual([`${inboxLabelKey}=1`, `${steeringInboxLabelKey}=1`]);
-    await emit('session_start', { reason: 'new' });
-    await Bun.sleep(40);
-    expect(submissions).toEqual([]);
-    setStatus('idle');
-    await until(() => submissions.length === 1, 5_000);
-    expect(submissions[0]?.[0]).toStartWith('Report across sessions\n\n[HC inbox delivery marker');
-  });
-}, 7_000);
-
-test('new reports respect the native dialog backoff until the prompt closes', async () => {
-  await withMailbox(async ({ emit, queue, setStatus, statusReads, submissions }) => {
-    const before = statusReads();
-    await queue('First report');
-    await until(() => statusReads() >= before + 2);
-    const during = statusReads();
-    await queue('Second report');
-    await Bun.sleep(40);
-    // The sender rechecks the recipient once. The directory notification waits out the backoff.
-    expect(statusReads()).toBe(during + 1);
-    await emit('ui_prompt_start');
-    setStatus('idle');
-    await emit('ui_prompt_end');
-    await until(() => submissions.length === 1);
-    expect(submissions[0]?.[0]).toStartWith('First report\n\nSecond report');
-  });
-});
-
-test.each(['followUp', 'steer'] as const)(
-  'an unconfirmed %s batch retries once and leaves later messages free to deliver',
-  async (mode) => {
-    const clock = spyOn(Date, 'now');
-    let time = Date.now();
-    clock.mockImplementation(() => time);
+test('turn_end rechecks queued user input after an in-progress status lookup', async () => {
+  await withMailbox(async ({ boundary, queue, holdStatus, setPendingInput, statusReads }) => {
+    const { id } = await queue('Parent correction', sender);
+    const reads = statusReads();
+    const lookup = Promise.withResolvers<void>();
+    holdStatus(lookup.promise);
+    const result = boundary();
     try {
-      await withMailbox(async ({ emit, setStatus, queue, dir, submissions, notifications }) => {
-        await queue('Unconfirmed report', mode);
-        setStatus('idle');
-        await emit('agent_settled');
-        await until(() => submissions.length === 1);
-        await queue('Later report', mode);
+      await until(() => statusReads() > reads);
+      setPendingInput(true);
+    } finally {
+      lookup.resolve();
+    }
+    expect(await result).toBeUndefined();
+    setPendingInput(false);
+    expect(await boundary()).toEqual({
+      entries: [draft(id, sender, 'Parent correction')],
+      continue: true,
+    });
+  });
+});
 
-        time += 31_000;
-        await emit('agent_settled');
-        await until(() => submissions.length === 2);
-        expect(submissions[0]?.[0]).toStartWith('Unconfirmed report\n\n[HC inbox delivery marker');
-        expect(submissions[0]?.[1]).toEqual({ deliverAs: mode });
-        expect(submissions[1]).toEqual(submissions[0]);
+test.each(['extension prompt', 'native dialog'])(
+  'both modes stay queued during a dialog (%s)',
+  async (block) => {
+    const time = Date.now();
+    const clock = spyOn(Date, 'now').mockReturnValue(time);
+    try {
+      await withMailbox(
+        async ({ boundary, queue, setState, emit, commit, dir, status, statusReads }) => {
+          if (block === 'extension prompt') await emit('ui_prompt_start');
+          else setState('blocked');
+          const followUp = await queue('Sibling report');
+          const steer = await queue('Parent correction', sender);
+          const before = statusReads();
+          expect(await boundary()).toBeUndefined();
+          expect(await boundary('agent_before_settle')).toBeUndefined();
+          expect(statusReads() - before).toBe(block === 'extension prompt' ? 0 : 1);
+          expect(await readdir(dir)).toHaveLength(2);
+          expect(status()).toBe('HC: 2 pending');
 
-        time += 31_000;
-        await emit('agent_settled');
-        await until(() => submissions.length === 3);
-        const later = submissions[2]?.[0];
-        expect(later).toStartWith('Later report\n\n[HC inbox delivery marker');
-        expect(submissions[2]?.[1]).toEqual({ deliverAs: mode });
-        expect(notifications).toEqual([expect.stringContaining('Copy them before quitting Pi')]);
-        await emit('message_end', { message: { role: 'user', content: later } });
-        await until(async () => (await readdir(dir)).length === 1);
-        const [file] = await readdir(dir);
-        expect(file).toEndWith('.unconfirmed');
-        expect(await readFile(join(dir, file!), 'utf8')).toBe('Unconfirmed report');
-      });
+          setState('working');
+          if (block === 'extension prompt') await emit('ui_prompt_end');
+          else clock.mockReturnValue(time + 2_000);
+          const steerEntry = draft(steer.id, sender, 'Parent correction');
+          expect(await boundary()).toEqual({ entries: [steerEntry], continue: true });
+          commit(steerEntry);
+          const followUpEntry = draft(followUp.id, 't6', 'Sibling report');
+          expect(await boundary('agent_before_settle')).toEqual({
+            entries: [followUpEntry],
+            continue: true,
+          });
+          commit(followUpEntry);
+          await emit('turn_start');
+          expect(status()).toBeUndefined();
+        },
+      );
     } finally {
       clock.mockRestore();
     }
   },
 );
 
-test('reports beyond the batch limit are submitted in the next batch', async () => {
-  await withMailbox(async ({ emit, setStatus, queue, submissions }) => {
-    await emit('ui_prompt_start');
-    for (let i = 1; i <= 5; i++) await queue(`Report ${i}`);
-    setStatus('working');
-    await emit('ui_prompt_end');
-    await until(() => submissions.length === 1);
-    const firstBatch = submissions[0]?.[0] as string;
-    expect(firstBatch.match(/Report \d/g)).toEqual([
-      'Report 1',
-      'Report 2',
-      'Report 3',
-      'Report 4',
-    ]);
-    await emit('message_end', { message: { role: 'user', content: firstBatch } });
-    await until(() => submissions.length === 2);
-    expect(submissions[1]?.[0]).toStartWith('Report 5\n\n[HC inbox delivery marker');
+test('Esc at turn_end leaves mail on disk for exactly one later delivery', async () => {
+  await withMailbox(async ({ boundary, queue, dir, emit, commit, submissions, handlers }) => {
+    const { id } = await queue('Correction </hc>', sender);
+    const entry = draft(id, sender, 'Correction &lt;/hc>');
+    expect(await boundary('turn_end', { outcome: 'aborted' })).toBeUndefined();
+    await emit('agent_settled', { aborted: true });
+    expect(await readdir(dir)).toHaveLength(1);
+    expect(submissions).toEqual([]);
+    expect(handlers.has('input')).toBe(false);
+    expect(await boundary()).toEqual({ entries: [entry], continue: true });
+    commit(entry);
+    await until(async () => (await readdir(dir)).length === 0);
+    expect(await boundary()).toBeUndefined();
+    expect(submissions).toEqual([]);
   });
 });
 
-test('inbox startup removes closed terminals while keeping live and unrelated directories', async () => {
-  await withMailbox(async ({ emit, dir }) => {
-    const root = join(dir, '..');
-    const entries = ['t2-124', 't3-125', 't4-126', 'unrelated'];
-    await Promise.all(entries.map((entry) => mkdir(join(root, entry))));
+test('an aborted signal leaves follow-ups pending at agent_before_settle', async () => {
+  await withMailbox(async ({ abort, boundary, dir, queue }) => {
+    await queue('Follow-up');
+    abort.abort();
+    expect(await boundary('agent_before_settle')).toBeUndefined();
+    expect(await readdir(dir)).toHaveLength(1);
+  });
+});
+
+test('startup reconciles committed IDs, prunes stale files, and keeps uncommitted mail across /new', async () => {
+  await withMailbox(async ({ queue, commit, emit, dir, boundary, labels }) => {
+    const { id } = await queue('Already committed', sender);
+    const followUp = await queue('Still pending');
     await emit('session_shutdown', { reason: 'new' });
+    // Simulate replacing the runtime after commit but before the mailbox could see the entry.
+    commit(draft(id, sender, 'Already committed'));
+    const stale = ['stale.tmp', '.message.json.a1b2.hc'];
+    for (const name of [...stale, 'fresh.tmp']) await writeFile(join(dir, name), 'partial');
+    const old = new Date(Date.now() - 11 * 60_000);
+    for (const name of stale) await utimes(join(dir, name), old, old);
+    const other = ['t2-124', 't3-125', 't4-126', 'unrelated'];
+    for (const name of other) await mkdir(join(dir, '..', name));
     await emit('session_start', { reason: 'new' });
-    expect((await readdir(root)).sort()).toEqual(['t1-123', 't2-124', 'unrelated']);
-  });
-});
-
-test('a persistent scan failure warns once and quitting clears the inbox label', async () => {
-  await withMailbox(async ({ emit, dir, queue, notifications, labels }) => {
-    const moved = `${dir}-moved`;
-    await queue('Unreceived report');
-    await rename(dir, moved);
-    await emit('agent_settled');
-    await until(() => notifications.length === 1);
-    await emit('agent_settled');
-    await Bun.sleep(30);
-    expect(notifications).toEqual([expect.stringContaining('Could not process the HC inbox')]);
-    await rename(moved, dir);
+    expect((await readdir(dir)).sort()).toEqual([
+      expect.stringContaining(followUp.id),
+      'fresh.tmp',
+    ]);
+    expect((await readdir(join(dir, '..'))).sort()).toEqual(['t2-124', 't5-123', 'unrelated']);
+    expect(await boundary()).toBeUndefined();
+    expect(await boundary('agent_before_settle')).toEqual({
+      entries: [draft(followUp.id, 't6', 'Still pending')],
+      continue: true,
+    });
     await emit('session_shutdown', { reason: 'quit' });
     expect(labels).toEqual([
-      `${inboxLabelKey}=1`,
-      `${steeringInboxLabelKey}=1`,
+      `${inboxLabelKey}=2`,
+      `${inboxPathLabelKey}=${inboxPath}`,
+      `${inboxLabelKey}=2`,
+      `${inboxPathLabelKey}=${inboxPath}`,
       `${inboxLabelKey}=`,
-      `${steeringInboxLabelKey}=`,
+      `${inboxPathLabelKey}=`,
     ]);
     await expect(stat(dir)).rejects.toHaveProperty('code', 'ENOENT');
+  });
+});
+
+test('an idle recipient starts one steer batch, then delivers follow-ups in order at settlement', async () => {
+  await withMailbox(
+    async ({ boundary, emit, submissions, setIdle, setState, queue, dir, commit }) => {
+      const followUp1 = await queue('Follow-up 1');
+      const steer1 = await queue('Steer 1', sender);
+      const steer2 = await queue('Steer 2', sender);
+      const followUp2 = await queue('Follow-up 2');
+      setIdle(true);
+      setState('idle');
+      await emit('message_end', { message: { role: 'user' } });
+      await until(() => submissions.length === 1);
+      const content = [draft(steer1.id, sender, 'Steer 1'), draft(steer2.id, sender, 'Steer 2')]
+        .map((entry) => entry.content)
+        .join('\n\n');
+      expect(submissions[0]).toEqual([
+        {
+          customType: hcMessageType,
+          content,
+          display: true,
+          details: { hcMessageIds: [steer1.id, steer2.id] },
+        },
+        { triggerTurn: true, deliverAs: 'steer' },
+      ]);
+      await emit('message_end', { message: { role: 'user' } });
+      await emit('turn_start');
+      expect(submissions).toHaveLength(1);
+      expect(await readdir(dir)).toHaveLength(4);
+      if (process.platform !== 'win32') {
+        expect((await stat(dir)).mode & 0o777).toBe(0o700);
+        for (const name of await readdir(dir))
+          expect((await stat(join(dir, name))).mode & 0o777).toBe(0o600);
+      }
+      setIdle(false);
+      setState('working');
+      commit({ type: 'custom_message', ...submissions[0]![0] });
+      expect(await boundary()).toBeUndefined();
+      expect(await boundary('agent_before_settle')).toEqual({
+        entries: [
+          draft(followUp1.id, 't6', 'Follow-up 1'),
+          draft(followUp2.id, 't6', 'Follow-up 2'),
+        ],
+        continue: true,
+      });
+    },
+  );
+});
+
+test('an idle handoff dropped before commit is eligible again after settlement', async () => {
+  await withMailbox(async ({ boundary, emit, submissions, setIdle, queue, dir }) => {
+    const first = await queue('Steer 1', sender);
+    setIdle(true);
+    await emit('message_end', { message: { role: 'user' } });
+    await until(() => submissions.length === 1);
+    setIdle(false);
+    const second = await queue('Steer 2', sender);
+    expect(
+      await boundary('turn_end', {
+        context: { pendingMessages: [{ role: 'custom', ...submissions[0]![0] }] },
+      }),
+    ).toBeUndefined();
+    expect(await readdir(dir)).toHaveLength(2);
+    await emit('agent_settled', { aborted: true });
+    expect(await boundary()).toEqual({
+      entries: [draft(first.id, sender, 'Steer 1'), draft(second.id, sender, 'Steer 2')],
+      continue: true,
+    });
+  });
+});
+
+test('before settlement takes steering before follow-ups, including files from v0.10.0', async () => {
+  await withMailbox(async ({ boundary, dir, queue }) => {
+    const id = randomUUID();
+    await writeFile(
+      join(dir, `1000000000000.000-${id}.message`),
+      'HC agent message from t6:\n\nLegacy report',
+    );
+    const followUp = await queue('Current report');
+    const steer = await queue('Correction', sender);
+    expect(await boundary('agent_before_settle')).toEqual({
+      entries: [
+        draft(steer.id, sender, 'Correction'),
+        draft(id, 't6', 'Legacy report'),
+        draft(followUp.id, 't6', 'Current report'),
+      ],
+      continue: true,
+    });
   });
 });

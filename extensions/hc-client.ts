@@ -54,7 +54,7 @@ export class HcError extends Error {
   }
 }
 
-export function canReceive(terminal: Terminal) {
+function canReceive(terminal: Terminal) {
   return (
     terminal.state === 'live' &&
     terminal.status?.app === 'pi' &&
@@ -140,17 +140,7 @@ export class HcClient {
     }
   }
 
-  async send(terminal: Terminal, message: string, options: { strictStatus?: boolean } = {}) {
-    try {
-      return await this.deliver(terminal, message);
-    } catch (error) {
-      // A status mismatch means hc typed nothing. It is safe to refresh the target once.
-      if (options.strictStatus || !(error instanceof HcError) || error.code !== 10) throw error;
-      return this.deliver(await this.get(terminal.address), message);
-    }
-  }
-
-  private deliver(terminal: Terminal, message: string) {
+  send(terminal: Terminal, message: string) {
     if (!canReceive(terminal)) {
       const reason = `${terminal.address} is ${terminal.status?.state ?? terminal.state} and is not ready for Pi input. Check its terminal before retrying.`;
       if (

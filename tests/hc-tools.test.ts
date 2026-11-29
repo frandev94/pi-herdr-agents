@@ -9,7 +9,12 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { childPiArgs } from '../extensions/agent-profiles.ts';
-import { inboxLabelKey, steeringInboxLabelKey } from '../extensions/hc-mailbox.ts';
+import {
+  hcMessageType,
+  inboxLabelKey,
+  inboxPathLabelKey,
+  type RemoteMailboxWriter,
+} from '../extensions/hc-mailbox.ts';
 import { childSessionDir, registerHcTools } from '../extensions/hc-tools.ts';
 
 const workspace = process.cwd();
@@ -32,6 +37,7 @@ function register(
   cwd = workspace,
   sessionDir = '',
   inboxRoot?: string,
+  writeRemote?: RemoteMailboxWriter,
 ) {
   const tools = new Map<string, ToolDefinition>();
   registerHcTools(
@@ -45,6 +51,7 @@ function register(
     '/package/extensions/index.ts',
     undefined,
     inboxRoot,
+    writeRemote,
   );
   return (name: string, params: Record<string, unknown>) =>
     tools.get(name)!.execute('test', params, undefined, undefined, {
@@ -470,65 +477,85 @@ test('hc_read, hc_stop, and hc_rm act on managed direct children', async () => {
   ]);
 });
 
-test('hc_send routes to the parent and managed peers, and rejects unrelated terminals', async () => {
-  const sends: string[][] = [];
+const mailboxCoreId = 'a'.repeat(32);
+const senderCoreId = 'b'.repeat(32);
+
+function inboxLabels(address: string) {
+  return {
+    [inboxLabelKey]: '2',
+    [inboxPathLabelKey]: `.pi/herdr-inbox/${mailboxCoreId}/${address.split('/').at(-1)}-123`,
+  };
+}
+
+async function readMail(dir: string, expected: object) {
+  const files = await readdir(dir);
+  expect(files).toHaveLength(1);
+  const { id, sentAt, ...mail } = JSON.parse(await readFile(join(dir, files[0]!), 'utf8'));
+  expect(id).toBeString();
+  expect(sentAt).toBeNumber();
+  expect(files[0]).toBe(`${sentAt.toFixed(3)}-${id}.json`);
+  expect(mail).toMatchObject(expected);
+  return id;
+}
+
+test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrelated terminals', async () => {
+  const inbox = await mkdtemp(join(tmpdir(), 'hc-tools-inbox-'));
+  const recipients = [parent, sibling, child];
+  const states = ['blocked', 'done', 'working'];
+  const modes = ['followUp', 'followUp', 'steer'];
   const newChild = { ...child, address: 't6' };
   const terminals = [self, sibling, unrelated, child, newChild];
-  let siblingState = 'working';
-  const invoke = register(async (_command, args) => {
-    switch (args[0]) {
-      case 'get':
-        if (args.at(-1) === parent.address) return stdout(parent);
-        if (args.at(-1) === sibling.address) {
-          return stdout({ ...sibling, status: { app: 'pi', state: siblingState } });
+  try {
+    const invoke = register(
+      async (_command, args) => {
+        switch (args[0]) {
+          case 'get': {
+            const index = recipients.findIndex((terminal) => terminal.address === args.at(-1));
+            if (index >= 0) {
+              return stdout({
+                ...recipients[index],
+                created_ms: 123,
+                status: { app: 'pi', state: states[index] },
+                labels: inboxLabels(args.at(-1)!),
+              });
+            }
+            return stdout(terminals.find((terminal) => terminal.address === args.at(-1)));
+          }
+          case 'ls':
+            expect(args).toEqual(['ls', '--json', '--all', '--label', 'pi-herdr-agents=agent']);
+            return stdout({ terminals });
+          default:
+            throw new Error(`Unexpected ${args[0]}`);
         }
-        return stdout(terminals.find((terminal) => terminal.address === args.at(-1)));
-      case 'ls':
-        expect(args).toEqual(['ls', '--json', '--all', '--label', 'pi-herdr-agents=agent']);
-        return stdout({ terminals });
-      case 'send':
-        sends.push(args);
-        if (args.at(-2) === 't3' && args.includes('--if')) {
-          siblingState = 'done';
-          return { ...stdout(null), code: 10, stderr: '{"error":{"kind":"status_mismatch"}}' };
-        }
-        return stdout({ started: true, turn: 1 });
-      default:
-        throw new Error(`Unexpected ${args[0]}`);
+      },
+      workspace,
+      '',
+      inbox,
+    );
+    expect((await invoke('hc_agents', {})).details).toMatchObject({
+      parent: { address: 't1' },
+      children: [{ address: 't5' }, { address: 't6' }],
+      siblings: [{ address: 't3' }],
+    });
+    for (const [index, { address }] of recipients.entries()) {
+      const dir = join(inbox, mailboxCoreId, `${address}-123`);
+      await mkdir(dir, { recursive: true });
+      const params =
+        address === parent.address ? { message: 'Report' } : { target: address, message: 'Report' };
+      const { details } = await invoke('hc_send', params);
+      const id = await readMail(dir, {
+        from: 't2',
+        mode: modes[index],
+        body: 'HC agent message from t2:\n\nReport',
+      });
+      expect(details).toEqual({ target: address, queued: true, id });
     }
-  });
-  const family = await invoke('hc_agents', {});
-  expect(family.details).toMatchObject({
-    parent: { address: 't1' },
-    children: [{ address: 't5' }, { address: 't6' }],
-    siblings: [{ address: 't3' }],
-  });
-  await invoke('hc_send', { message: 'Report to parent' });
-  await invoke('hc_send', { target: 't3', message: 'Coordinate with sibling' });
-  await expect(invoke('hc_send', { target: 't4', message: 'Outside' })).rejects.toThrow(
-    'not your parent',
-  );
-  expect(sends).toEqual([
-    [
-      'send',
-      '--json',
-      '--if',
-      'working',
-      '--',
-      't1',
-      'HC agent message from t2:\n\nReport to parent',
-    ],
-    [
-      'send',
-      '--json',
-      '--if',
-      'working',
-      '--',
-      't3',
-      'HC agent message from t2:\n\nCoordinate with sibling',
-    ],
-    ['send', '--json', '--', 't3', 'HC agent message from t2:\n\nCoordinate with sibling'],
-  ]);
+    await expect(invoke('hc_send', { target: 't4', message: 'Outside' })).rejects.toThrow(
+      'not your parent',
+    );
+  } finally {
+    await rm(inbox, { recursive: true, force: true });
+  }
 });
 
 test('hc_subagent places the child in a new, shared, or own tab', async () => {
@@ -694,65 +721,108 @@ test('hc_renew types /new, waits for a new session, and sends the new task', asy
 const root = { address: 't2', parent: null, state: 'live' };
 const peerLabel = 'pi-herdr-agents.peer=1';
 
-test('a root lists peers on any machine and messages remote peers with its global address', async () => {
+test('a root queues a message to a blocked remote peer with its global address', async () => {
   const localPeer = { address: 't7', parent: null, state: 'live', agent: 'pi', status: 'done' };
-  const remotePeer = { address: 'm5/t3', parent: null, state: 'live', agent: 'pi', status: 'idle' };
+  const remotePeer = {
+    address: 'm5/t3',
+    parent: null,
+    state: 'live',
+    agent: 'pi',
+    status: 'blocked',
+  };
   const remoteChild = { address: 'm5/t4', parent: 't3', state: 'live' };
-  const sends: string[][] = [];
-  const invoke = register(async (_command, args) => {
-    switch (args[0]) {
-      case 'get':
-        switch (args.at(-1)) {
-          case root.address:
-            return stdout(root);
-          case localPeer.address:
-            return stdout({ ...localPeer, status: { app: 'pi', state: 'done' } });
-          case remotePeer.address:
-          case 'core-m5/t3':
-            return stdout({ ...remotePeer, status: { app: 'pi', state: 'idle' } });
-          default:
-            return { ...stdout(null), code: 3, stderr: '{"error":{"kind":"not_found"}}' };
-        }
-      case 'ls':
-        return stdout({
-          terminals: args.at(-1) === peerLabel ? [root, localPeer, remotePeer, remoteChild] : [],
-        });
-      case 'server':
-        expect(args).toEqual(['server', '--json', 'status']);
-        return stdout({ core: { id: 'core-m4', name: 'm4' } });
-      case 'send':
-        sends.push(args);
-        return stdout({ started: true, turn: 1 });
-      default:
-        throw new Error(`Unexpected ${args[0]}`);
-    }
-  });
+  const alias = `${mailboxCoreId}/t3`;
+  const writes: {
+    args: string[];
+    data: { id: string; sentAt: number; body: string; from: string; mode: string };
+  }[] = [];
+  const labels: Record<string, string> = inboxLabels(remotePeer.address);
+  const invoke = register(
+    async (_command, args) => {
+      switch (args[0]) {
+        case 'get':
+          switch (args.at(-1)) {
+            case root.address:
+              return stdout(root);
+            case remotePeer.address:
+            case alias:
+              return stdout({
+                ...remotePeer,
+                created_ms: 123,
+                status: { app: 'pi', state: 'blocked' },
+                labels,
+              });
+            default:
+              return { ...stdout(null), code: 3, stderr: '{"error":{"kind":"not_found"}}' };
+          }
+        case 'ls':
+          return stdout({
+            terminals: args.at(-1) === peerLabel ? [root, localPeer, remotePeer, remoteChild] : [],
+          });
+        case 'server':
+          expect(args).toEqual(['server', '--json', 'status']);
+          return stdout({ core: { id: senderCoreId, name: 'm4' } });
+        default:
+          throw new Error(`Unexpected ${args[0]}`);
+      }
+    },
+    workspace,
+    '',
+    undefined,
+    async (args, input) => {
+      writes.push({ args, data: JSON.parse(input) });
+    },
+  );
 
   expect((await invoke('hc_agents', {})).details).toMatchObject({
     parent: null,
     peers: [{ address: 't7' }, { address: 'm5/t3' }],
   });
-  // A reply uses the address from the hc envelope, which names the machine by its core ID.
-  await invoke('hc_send', { target: 'core-m5/t3', message: 'Remote' });
-  await invoke('hc_send', { target: 't7', message: 'Local' });
+  const { details } = await invoke('hc_send', { target: alias, message: 'Remote report' });
+  expect(writes).toHaveLength(1);
+  const { args, data } = writes[0]!;
+  expect(details).toEqual({ target: remotePeer.address, queued: true, id: data.id });
+  expect(args).toEqual([
+    'file',
+    'write',
+    '--on',
+    'm5',
+    `${labels[inboxPathLabelKey]}/${data.sentAt.toFixed(3)}-${data.id}.json`,
+  ]);
+  expect(data).toEqual({
+    id: expect.any(String),
+    from: `${senderCoreId}/t2`,
+    mode: 'followUp',
+    body: `HC agent message from ${senderCoreId}/t2:\n\nRemote report`,
+    sentAt: expect.any(Number),
+  });
   await expect(invoke('hc_send', { target: 'm5/t4', message: 'Not a root' })).rejects.toThrow(
     'not your parent',
   );
   await expect(invoke('hc_send', { target: 'm6/t1', message: 'Unknown' })).rejects.toThrow(
     'not your parent',
   );
-  expect(sends).toEqual([
-    [
-      'send',
-      '--json',
-      '--if',
-      'idle',
-      '--',
-      'm5/t3',
-      'HC agent message from core-m4/t2:\n\nRemote',
-    ],
-    ['send', '--json', '--', 't7', 'HC agent message from t2:\n\nLocal'],
-  ]);
+  for (const path of [
+    '../elsewhere',
+    `${inboxLabels(remotePeer.address)[inboxPathLabelKey]}\n`,
+    `.pi/herdr-inbox/${mailboxCoreId}/t4-123`,
+    `.pi/herdr-inbox/${mailboxCoreId}/t3-124`,
+  ]) {
+    labels[inboxPathLabelKey] = path;
+    await expect(
+      invoke('hc_send', { target: remotePeer.address, message: 'Invalid mailbox' }),
+    ).rejects.toThrow('invalid or mismatched inbox path');
+  }
+  delete labels[inboxPathLabelKey];
+  await expect(
+    invoke('hc_send', { target: remotePeer.address, message: 'Missing path' }),
+  ).rejects.toThrow('publish its mailbox');
+  labels[inboxPathLabelKey] = inboxLabels(remotePeer.address)[inboxPathLabelKey];
+  labels[inboxLabelKey] = '1';
+  await expect(
+    invoke('hc_send', { target: remotePeer.address, message: 'Recipient on v0.10.0' }),
+  ).rejects.toThrow('must upgrade pi-herdr-agents');
+  expect(writes).toHaveLength(1);
 });
 
 function sessionFile(lines: object[]) {
@@ -823,9 +893,23 @@ test('hc_read returns the current branch of a peer transcript', async () => {
       { type: 'message', id: 'x', parentId: 'b', message: { role: 'user', content: 'Abandoned' } },
       { type: 'message', id: 'e', parentId: 'd', message: { role: 'user', content: 'Second' } },
       {
+        type: 'custom_message',
+        id: 'hc',
+        parentId: 'e',
+        customType: hcMessageType,
+        content: 'Mailbox report',
+      },
+      {
+        type: 'custom_message',
+        id: 'other',
+        parentId: 'hc',
+        customType: 'other-extension',
+        content: 'Private extension content',
+      },
+      {
         type: 'message',
         id: 'f',
-        parentId: 'e',
+        parentId: 'other',
         message: {
           role: 'assistant',
           content: [
@@ -848,6 +932,7 @@ test('hc_read returns the current branch of a peer transcript', async () => {
       { role: 'user', text: 'First' },
       { role: 'assistant', text: 'Answer one', timestamp: 't-b' },
       { role: 'user', text: 'Second' },
+      { role: 'user', text: 'Mailbox report' },
       { role: 'assistant', text: 'y'.repeat(4_000), truncated: true },
     ],
   });
@@ -988,219 +1073,43 @@ test('hc_subagent stops waiting when the child reports an error', async () => {
   expect(gets).toBe(1);
 });
 
-test('hc_send queues a child report when the parent becomes blocked during delivery', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'hc-tools-inbox-'));
-  const dir = join(root, 't1-123');
-  const target = { ...parent, created_ms: 123, labels: { [inboxLabelKey]: '1' } };
-  let sends = 0;
-  let replaceParent = false;
-  let flap = false;
+test('hc_send queues a notice for the parent when a sibling cannot take a message', async () => {
+  const inbox = await mkdtemp(join(tmpdir(), 'hc-tools-inbox-'));
+  const dir = join(inbox, mailboxCoreId, 't1-123');
   const invoke = register(
     async (_command, args) => {
       switch (args[0]) {
-        case 'ls':
-          return stdout({ terminals: [] });
         case 'get':
-          return stdout(args.at(-1) === self.address ? self : target);
-        case 'send':
-          sends++;
-          if (replaceParent) target.created_ms++;
-          target.status = {
-            app: 'pi',
-            state: flap ? (target.status.state === 'working' ? 'idle' : 'working') : 'blocked',
-          };
-          return { ...stdout({ reason: 'status_mismatch' }), code: 10 };
+          if (args.at(-1) === parent.address) {
+            return stdout({ ...parent, created_ms: 123, labels: inboxLabels(parent.address) });
+          }
+          if (args.at(-1) === sibling.address) {
+            return stdout({ ...sibling, name: 'reviewer', status: { app: 'pi', state: 'error' } });
+          }
+          return stdout({ ...self, name: 'coder' });
+        case 'ls':
+          return stdout({ terminals: [self, { ...sibling, name: 'reviewer' }] });
         default:
           throw new Error(`Unexpected ${args[0]}`);
       }
     },
     workspace,
     '',
-    root,
+    inbox,
   );
   try {
-    await mkdir(dir);
-    expect((await invoke('hc_send', { message: 'Review finished' })).details).toEqual({
-      target: 't1',
-      queued: true,
-      sent: false,
+    await mkdir(dir, { recursive: true });
+    await expect(invoke('hc_send', { target: 't3', message: 'Please review' })).rejects.toThrow(
+      't3 must upgrade pi-herdr-agents and publish its mailbox before it can receive messages. Your parent has been told.',
+    );
+    await readMail(dir, {
+      from: 't2',
+      mode: 'followUp',
+      body: expect.stringContaining(
+        't2 (coder) could not deliver a message to its sibling t3 (reviewer): t3 must upgrade pi-herdr-agents',
+      ),
     });
-    expect(sends).toBe(1);
-    const files = await readdir(dir);
-    expect(files).toHaveLength(1);
-    expect(await readFile(join(dir, files[0]!), 'utf8')).toBe(
-      'HC agent message from t2:\n\nReview finished',
-    );
-
-    delete (target.labels as Record<string, string>)[inboxLabelKey];
-    await expect(invoke('hc_send', { message: 'Legacy parent' })).rejects.toThrow('t1 is blocked');
-    expect(await readdir(dir)).toEqual(files);
-    await rm(join(dir, files[0]!));
-
-    target.labels[inboxLabelKey] = '1';
-    target.status = { app: 'pi', state: 'working' };
-    replaceParent = true;
-    const replacementDir = join(root, 't1-124');
-    await mkdir(replacementDir);
-    await expect(invoke('hc_send', { message: 'Report for the old parent' })).rejects.toThrow(
-      'The terminal t1 changed before the message could be queued.',
-    );
-    expect(await readdir(dir)).toEqual([]);
-    expect(await readdir(replacementDir)).toEqual([]);
-
-    target.status = { app: 'pi', state: 'working' };
-    replaceParent = false;
-    flap = true;
-    const beforeFlap = sends;
-    expect((await invoke('hc_send', { message: 'Report during status changes' })).details).toEqual({
-      target: 't1',
-      queued: true,
-      sent: false,
-    });
-    expect(sends - beforeFlap).toBe(2);
-    expect(await readdir(replacementDir)).toHaveLength(1);
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(inbox, { recursive: true, force: true });
   }
-});
-
-test('hc_send checks for earlier steering again before retrying a direct send', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'hc-tools-inbox-'));
-  const dir = join(root, `${child.address}-123`);
-  const target = {
-    ...child,
-    created_ms: 123,
-    status: { app: 'pi', state: 'idle' },
-    labels: { [inboxLabelKey]: '1', [steeringInboxLabelKey]: '1' },
-  };
-  // A future filename also checks that a clock change cannot put the new message ahead of it.
-  const earlierFile = '3000000000000.000-earlier.steer';
-  let directAttempts = 0;
-  const invoke = register(
-    async (_command, args) => {
-      switch (args[0]) {
-        case 'ls':
-          return stdout({ terminals: [child] });
-        case 'get':
-          if (args.at(-1) === self.address) return stdout(self);
-          if (args.at(-1) === parent.address) return stdout(parent);
-          return stdout(target);
-        case 'send':
-          directAttempts++;
-          expect(directAttempts).toBe(1);
-          await writeFile(join(dir, earlierFile), 'Earlier correction');
-          target.status.state = 'working';
-          return { ...stdout({ reason: 'status_mismatch' }), code: 10 };
-        default:
-          throw new Error(`Unexpected ${args[0]}`);
-      }
-    },
-    workspace,
-    '',
-    root,
-  );
-  try {
-    await mkdir(dir);
-    const result = await invoke('hc_send', { target: child.address, message: 'Later correction' });
-    expect(result.details).toEqual({ target: child.address, queued: true, sent: false });
-    expect(directAttempts).toBe(1);
-    const files = (await readdir(dir)).sort();
-    expect(files).toHaveLength(2);
-    expect(files[0]).toBe(earlierFile);
-    expect(await readFile(join(dir, files[1]!), 'utf8')).toContain('Later correction');
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test.each([
-  [self, child, '.steer'],
-  [self, sibling, '.message'],
-  [root, { ...root, address: 't7' }, '.message'],
-  [root, { ...root, address: 'm5/t7' }, null],
-] as const)(
-  'hc_send applies mailbox fallback by sender and recipient',
-  async (sender, target, suffix) => {
-    const inbox = await mkdtemp(join(tmpdir(), 'hc-tools-inbox-'));
-    const dir = join(inbox, `${target.address}-123`);
-    const labels: Record<string, string> = { [inboxLabelKey]: '1' };
-    const blocked = {
-      ...target,
-      created_ms: 123,
-      status: { app: 'pi', state: 'blocked' },
-      labels,
-    };
-    const invoke = register(
-      async (_command, args) => {
-        switch (args[0]) {
-          case 'get':
-            if (args.at(-1) === sender.address) return stdout(sender);
-            if (args.at(-1) === parent.address) return stdout(parent);
-            return stdout(blocked);
-          case 'ls':
-            return stdout({ terminals: [target] });
-          case 'server':
-            return stdout({ core: { id: 'core-m4' } });
-          default:
-            throw new Error(`Unexpected ${args[0]}`);
-        }
-      },
-      workspace,
-      '',
-      inbox,
-    );
-    const send = () => invoke('hc_send', { target: target.address, message: 'Please review' });
-    try {
-      if (!suffix) {
-        await expect(send()).rejects.toThrow(`${target.address} is blocked`);
-        expect(await readdir(inbox)).toEqual([]);
-        return;
-      }
-      await mkdir(dir);
-      if (suffix === '.steer') {
-        await expect(send()).rejects.toThrow(`${target.address} is blocked`);
-        expect(await readdir(dir)).toEqual([]);
-        labels[steeringInboxLabelKey] = '1';
-      }
-      expect((await send()).details).toEqual({ target: target.address, queued: true, sent: false });
-      const files = await readdir(dir);
-      expect(files).toHaveLength(1);
-      expect(files[0]).toEndWith(suffix);
-      expect(await readFile(join(dir, files[0]!), 'utf8')).toBe(
-        `HC agent message from ${sender.address}:\n\nPlease review`,
-      );
-    } finally {
-      await rm(inbox, { recursive: true, force: true });
-    }
-  },
-);
-
-test('hc_send tells the parent when a sibling cannot take a message', async () => {
-  const sends: string[][] = [];
-  const invoke = register(async (_command, args) => {
-    switch (args[0]) {
-      case 'get':
-        if (args.at(-1) === parent.address) return stdout(parent);
-        if (args.at(-1) === sibling.address) {
-          return stdout({ ...sibling, name: 'reviewer', status: { app: 'pi', state: 'error' } });
-        }
-        return stdout({ ...self, name: 'coder' });
-      case 'ls':
-        return stdout({ terminals: [self, { ...sibling, name: 'reviewer' }] });
-      case 'send':
-        sends.push(args);
-        return stdout({ started: true, turn: 1 });
-      default:
-        throw new Error(`Unexpected ${args[0]}`);
-    }
-  });
-  await expect(invoke('hc_send', { target: 't3', message: 'Please review' })).rejects.toThrow(
-    't3 is error and is not ready for Pi input. Check its terminal before retrying. Your parent has been told.',
-  );
-  expect(sends).toHaveLength(1);
-  expect(sends[0]!.slice(0, 6)).toEqual(['send', '--json', '--if', 'working', '--', 't1']);
-  expect(sends[0]!.at(-1)).toStartWith('HC agent message from t2:\n\n');
-  expect(sends[0]!.at(-1)).toContain(
-    't2 (coder) could not deliver a message to its sibling t3 (reviewer): t3 is error',
-  );
 });

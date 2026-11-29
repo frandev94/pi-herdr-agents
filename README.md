@@ -37,7 +37,7 @@ Children store their Pi sessions in an `hc-children` subdirectory, so they stay 
 
 ## Automatic notices
 
-A child whose model fails cannot report with `hc_send`, and parents do not poll. The extension in each child therefore messages its parent on its own when a run ends in an error after Pi's own retries (with the error text, such as a content filter refusal), and when Pi opens a dialog and waits on it. These notices use the same inbox as `hc_send` when a local parent is blocked. A root, or a child whose parent is on another machine, sends no notices.
+A child whose model fails cannot report with `hc_send`, and parents do not poll. The extension in each child therefore messages its parent on its own when a run ends in an error after Pi's own retries (with the error text, such as a content filter refusal), and when Pi opens a dialog and waits on it. These notices go to the parent's mailbox through the same path as `hc_send`. A root, or a child whose parent is on another machine, sends no notices.
 
 ## Tools
 
@@ -81,13 +81,13 @@ The `pi-herdr-agents.session` label, updated at each session start, lets `hc_ren
 
 ### `hc_send`
 
-Send a message to the parent, a direct child, a sibling, or a peer. An idle recipient starts a turn with it. A working recipient handles it by sender: a message from its parent steers the current run, arriving after the running tool calls finish. Messages from children, siblings, and peers are queued as follow-ups, which arrive once the run has no more tool calls, so reports do not interrupt the work in progress.
+Queue a message for the parent, a direct child, a sibling, or a peer. `hc_send` returns `{"target": "t7", "queued": true, "id": "…"}` once the message is stored on the recipient's machine. A queued message needs no retry. Every recipient must run this version of pi-herdr-agents. Cross-machine messages require Herdr Core's `hc file write --on` command.
 
-A local Pi with a compatible inbox accepts messages on disk when it is blocked or has earlier inbox messages awaiting confirmation in the same delivery mode. `hc_send` returns `{"queued": true, "sent": false}` after saving the message. When Pi can take input again, it delivers messages in groups of up to four and keeps each sender address. Messages from a parent use steering even while a follow-up awaits delivery. Messages from children, siblings, and peers use follow-up delivery. Cross-machine sends use direct delivery.
+The recipient handles queued user input first, including steering and follow-ups. Mail waits while a dialog is open. An unsent draft can stay in the editor while Pi delivers mail. During a run, messages from the parent can steer at the next turn boundary after any tool calls finish. Messages from children, siblings, and peers wait until the run would otherwise end. An eligible idle recipient can start a run with all pending steering messages, or all pending follow-ups if there is no steering. Each mode preserves mailbox order.
 
-When Herdr reports a native Pi dialog as blocked, the delay before the next status check grows up to 30 seconds. Queued messages follow the terminal across `/new`, and the sender can finish without retrying. If Pi fails to confirm a batch, the inbox retries it once, then sets the messages aside as `.unconfirmed` files and displays a warning. Quitting Pi normally clears the inbox, including any messages still on disk. On startup, the extension removes inboxes for closed terminals on the same Herdr Core.
+Pi appends mailbox messages directly to the session and clears each file once its entry is committed. If Esc interrupts a run before delivery, the message stays queued and the editor keeps the user's input. Pending mail follows the terminal across `/new`, `/resume`, and `/reload`. The footer shows how many messages are pending. When Herdr reports a native Pi dialog as blocked, the status check backs off up to 30 seconds. A normal Pi exit clears the inbox, and startup removes inboxes for closed terminals on the same Herdr Core.
 
-When a message to a sibling cannot be delivered, for example because the sibling is in `error`, the tool fails and the extension also tells the parent.
+When a message to a sibling cannot be queued, for example because the sibling has exited, the tool fails and the extension tries to queue a notice for the parent.
 
 | Parameter | Description |
 | --- | --- |
@@ -194,6 +194,6 @@ bun test
 - `extensions/index.ts` is the sole Pi extension entry point.
 - `extensions/hc-tools.ts` registers the tools, and `extensions/hc-client.ts` runs hc commands and resolves terminal relationships.
 - `extensions/hc-transcript.ts` reads a Pi session file through hc for `hc_read`.
-- `extensions/hc-inbox.ts` turns incoming messages from children, siblings, and peers into follow-ups while Pi works.
+- `extensions/hc-mailbox.ts` queues messages and delivers them at Pi's turn and run boundaries.
 - `extensions/hc-health.ts` sends a child's automatic error and dialog notices to its parent.
 - `tests/` covers Pi package loading and tool behavior.

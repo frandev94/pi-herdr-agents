@@ -1,6 +1,5 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { HcClient } from './hc-client.ts';
-import { messagePrefix } from './hc-inbox.ts';
 import { sendWithMailbox } from './hc-mailbox.ts';
 
 const maxErrorLength = 2_000;
@@ -52,12 +51,13 @@ export function registerHcHealth(
     try {
       await sendWithMailbox(
         hc,
-        await hc.get(me.parent),
-        `${messagePrefix} ${address}:\n\n[Automatic notice from the pi-herdr-agents extension] ${label} ${news}`,
+        me.parent,
+        address,
+        `[Automatic notice from the pi-herdr-agents extension] ${label} ${news}`,
         { root: inboxRoot },
       );
     } catch {
-      // The parent is gone or cannot take input. hc still shows the child's status.
+      // hc still shows the child's status if the notice could not be queued.
     }
   }
 
