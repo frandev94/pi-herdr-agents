@@ -12,7 +12,7 @@ import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { HcClient, HcTimeoutError, type Terminal } from './hc-client.ts';
-import { hcSender, messagePrefix } from './hc-inbox.ts';
+import { hcSender, messagePrefix, renderHcMessage, type HcMessageMode } from './hc-inbox.ts';
 
 export const inboxLabelKey = 'pi-herdr-agents.inbox';
 export const inboxPathLabelKey = 'pi-herdr-agents.inbox-path';
@@ -32,7 +32,7 @@ const staleTempAge = 10 * 60_000;
 interface Mail {
   id: string;
   from: string;
-  mode: 'steer' | 'followUp';
+  mode: HcMessageMode;
   body: string;
   sentAt: number;
 }
@@ -241,10 +241,11 @@ function messageIds(details: unknown): string[] {
 
 /** Receive queued messages in the Pi that owns the terminal, across session replacements. */
 export function registerHcMailbox(
-  pi: Pick<ExtensionAPI, 'exec' | 'on' | 'sendMessage'>,
+  pi: Pick<ExtensionAPI, 'exec' | 'on' | 'sendMessage' | 'registerMessageRenderer'>,
   address: string,
   base = inboxRoot,
 ) {
+  pi.registerMessageRenderer(hcMessageType, renderHcMessage);
   const hc = new HcClient(pi.exec.bind(pi));
   let prompts = 0;
   let idlePaused = false;
@@ -418,7 +419,7 @@ export function registerHcMailbox(
                   customType: hcMessageType,
                   content: formatReport(mail),
                   display: true,
-                  details: { hcMessageId: mail.id },
+                  details: { hcMessageId: mail.id, from: mail.from, mode: mail.mode },
                 })),
               ],
               continue: true,
@@ -429,7 +430,10 @@ export function registerHcMailbox(
               customType: hcMessageType,
               content: batch.map(formatReport).join('\n\n'),
               display: true,
-              details: { hcMessageIds: batch.map((mail) => mail.id) },
+              details: {
+                hcMessageIds: batch.map((mail) => mail.id),
+                hcMessages: batch.map(({ id, from, mode }) => ({ id, from, mode })),
+              },
             },
             { triggerTurn: true, deliverAs: batch[0]!.mode },
           );

@@ -1,4 +1,8 @@
+import { getMarkdownTheme, type MessageRenderer } from '@earendil-works/pi-coding-agent';
+import { Container, Markdown, Text } from '@earendil-works/pi-tui';
+
 export const messagePrefix = 'HC agent message from';
+export type HcMessageMode = 'steer' | 'followUp';
 
 /**
  * Read the sender from a v0.10.0 inbox file. When present, Herdr's message envelope
@@ -11,3 +15,67 @@ export function hcSender(input: string) {
   if (!prefix) return undefined;
   return envelope ? envelope[1]! : prefix[1]!;
 }
+
+const reportEnd = '\n</hc>';
+
+function parseReports(content: string) {
+  if (!content.endsWith(reportEnd)) return;
+  const reports: { from: string; body: string }[] = [];
+  // formatReport escapes embedded HC tags, so only real envelopes have this separator.
+  for (const section of content.slice(0, -reportEnd.length).split(`${reportEnd}\n\n`)) {
+    const header = /^<hc from="((?:[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9_-]+)">\n/.exec(section);
+    if (!header) return;
+    const from = header[1]!;
+    const start = `${header[0]}${messagePrefix} ${from}:\n\n`;
+    if (!section.startsWith(start)) return;
+    const body = section.slice(start.length);
+    if (/<\/?hc(?=[\s>])/.test(body)) return;
+    reports.push({ from, body: body.replace(/&lt;(\/?hc)(?=[\s>])/g, '<$1') });
+  }
+  return reports;
+}
+
+interface ReportMetadata {
+  from?: string;
+  mode?: HcMessageMode;
+}
+
+export const renderHcMessage: MessageRenderer = ({ content, details }, { outputPad }, theme) => {
+  if (typeof content !== 'string') return;
+  const reports = parseReports(content);
+  if (!reports) return;
+  const metadata = details as (ReportMetadata & { hcMessages?: ReportMetadata[] }) | undefined;
+  const sectionMetadata =
+    Array.isArray(metadata?.hcMessages) && metadata.hcMessages.length === reports.length
+      ? metadata.hcMessages
+      : reports.length === 1
+        ? [metadata]
+        : [];
+  const background = (text: string) => theme.bg('userMessageBg', text);
+  const markdownTheme = getMarkdownTheme();
+  const component = new Container();
+  const label = theme.fg('customMessageLabel', theme.bold('[hc-message]'));
+  for (const [index, { from, body }] of reports.entries()) {
+    const entry = sectionMetadata[index];
+    const mode = entry?.from === from ? entry.mode : undefined;
+    // Older session entries record the sender in the envelope and omit the delivery mode.
+    const suffix = mode === 'steer' ? ' · steer' : mode === 'followUp' ? ' · follow-up' : '';
+    component.addChild(
+      new Text(`${label} ${theme.fg('dim', `${from}${suffix}`)}`, outputPad, 0, background),
+    );
+    component.addChild(
+      new Markdown(
+        body,
+        outputPad,
+        1,
+        markdownTheme,
+        {
+          color: (text) => theme.fg('userMessageText', text),
+          bgColor: background,
+        },
+        { preserveOrderedListMarkers: true, preserveBackslashEscapes: true },
+      ),
+    );
+  }
+  return component;
+};

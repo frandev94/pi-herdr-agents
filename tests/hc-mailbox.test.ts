@@ -120,6 +120,7 @@ function load(root: string) {
       on: (name: string, handler: (event: unknown, context: unknown) => unknown) =>
         handlers.set(name, handler),
       sendMessage: (...args: Submission) => submissions.push(args),
+      registerMessageRenderer: () => undefined,
     } as unknown as ExtensionAPI,
     terminal.address,
     root,
@@ -199,7 +200,7 @@ function draft(id: string, from: string, body: string): CustomMessageEntryDraft 
     customType: hcMessageType,
     content: `<hc from="${from}">\nHC agent message from ${from}:\n\n${body}\n</hc>`,
     display: true,
-    details: { hcMessageId: id },
+    details: { hcMessageId: id, from, mode: from === sender ? 'steer' : 'followUp' },
   };
 }
 
@@ -468,10 +469,15 @@ test('an aborted signal leaves follow-ups pending at agent_before_settle', async
 test('startup reconciles committed IDs, prunes stale files, and keeps uncommitted mail across /new', async () => {
   await withMailbox(async ({ queue, commit, emit, dir, inboxPath, boundary, labels }) => {
     const { id } = await queue('Already committed', sender);
+    const oldBatch = await queue('Earlier batch');
     const followUp = await queue('Still pending');
     await emit('session_shutdown', { reason: 'new' });
-    // Simulate replacing the runtime after commit but before the mailbox could see the entry.
-    commit(draft(id, sender, 'Already committed'));
+    // Reconcile both kinds of session entries written before renderer metadata was added.
+    commit({ ...draft(id, sender, 'Already committed'), details: { hcMessageId: id } });
+    commit({
+      ...draft(oldBatch.id, 't6', 'Earlier batch'),
+      details: { hcMessageIds: [oldBatch.id] },
+    });
     const stale = ['stale.tmp', '.message.json.a1b2.hc'];
     for (const name of [...stale, 'fresh.tmp']) await writeFile(join(dir, name), 'partial');
     const old = new Date(Date.now() - 11 * 60_000);
@@ -521,7 +527,13 @@ test('a non-aborted settle starts one idle steer batch, then delivers follow-ups
           customType: hcMessageType,
           content,
           display: true,
-          details: { hcMessageIds: [steer1.id, steer2.id] },
+          details: {
+            hcMessageIds: [steer1.id, steer2.id],
+            hcMessages: [
+              { id: steer1.id, from: sender, mode: 'steer' },
+              { id: steer2.id, from: sender, mode: 'steer' },
+            ],
+          },
         },
         { triggerTurn: true, deliverAs: 'steer' },
       ]);
@@ -538,6 +550,10 @@ test('a non-aborted settle starts one idle steer batch, then delivers follow-ups
       setState('working');
       commit({ type: 'custom_message', ...submissions[0]![0] });
       expect(await boundary()).toBeUndefined();
+      expect((await readdir(dir)).sort()).toEqual([
+        expect.stringContaining(followUp1.id),
+        expect.stringContaining(followUp2.id),
+      ]);
       expect(await boundary('agent_before_settle')).toEqual({
         entries: [
           draft(followUp1.id, 't6', 'Follow-up 1'),
@@ -585,7 +601,10 @@ test('a replacement session can idle-start with mail left paused by Esc', async 
     await emit('session_start', { reason: 'reload' });
     await until(() => submissions.length === 1);
     expect(widgetText()).toBe('Herdr Inbox (1) | pending');
-    expect(submissions[0]?.[0].details).toEqual({ hcMessageIds: [id] });
+    expect(submissions[0]?.[0].details).toEqual({
+      hcMessageIds: [id],
+      hcMessages: [{ id, from: 't6', mode: 'followUp' }],
+    });
   });
 });
 

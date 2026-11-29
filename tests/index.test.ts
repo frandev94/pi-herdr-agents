@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import type {
   ExtensionAPI,
   ExtensionToolContext,
+  MessageRenderer,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import extension from '../extensions/index.ts';
@@ -13,6 +14,7 @@ afterEach(() => {
 
 function load() {
   const tools = new Map<string, ToolDefinition>();
+  const renderers = new Map<string, MessageRenderer>();
   const listeners = new Map<string, (data: unknown) => void>();
   extension({
     exec: async () => {
@@ -23,8 +25,10 @@ function load() {
     on: () => undefined,
     registerFlag: () => undefined,
     registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+    registerMessageRenderer: (type: string, renderer: MessageRenderer) =>
+      renderers.set(type, renderer),
   } as unknown as ExtensionAPI);
-  return { tools, listeners };
+  return { tools, listeners, renderers };
 }
 
 test('the extension stays out of pi-subagents children that inherit the hc terminal', () => {
@@ -32,7 +36,9 @@ test('the extension stays out of pi-subagents children that inherit the hc termi
   process.env.PI_SUBAGENT_DEPTH = '1';
   expect(load().tools.size).toBe(0);
   process.env.PI_SUBAGENT_DEPTH = '0';
-  expect(load().tools.has('hc_subagent')).toBe(true);
+  const extension = load();
+  expect(extension.tools.has('hc_subagent')).toBe(true);
+  expect(extension.renderers.has('hc-message')).toBe(true);
 });
 
 test('allowedAgents from pi --agent restrict hc_subagent', async () => {
@@ -93,6 +99,7 @@ test('every Pi, a root included, publishes its peer label and session on session
     },
     registerFlag: () => undefined,
     registerTool: () => undefined,
+    registerMessageRenderer: () => undefined,
   } as unknown as ExtensionAPI);
 
   const start = (file: string | undefined) =>
