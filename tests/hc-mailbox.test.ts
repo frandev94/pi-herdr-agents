@@ -302,20 +302,67 @@ test.each(['turn_end', 'agent_before_settle'])(
   },
 );
 
-test('Esc at turn_end leaves mail on disk for exactly one later delivery', async () => {
-  await withMailbox(async ({ boundary, queue, dir, emit, commit, submissions, handlers }) => {
-    const { id } = await queue('Correction </hc>', sender);
-    const entry = draft(id, sender, 'Correction &lt;/hc>');
-    expect(await boundary('turn_end', { outcome: 'aborted' })).toBeUndefined();
-    await emit('agent_settled', { aborted: true });
-    expect(await readdir(dir)).toHaveLength(1);
-    expect(submissions).toEqual([]);
-    expect(handlers.has('input')).toBe(false);
-    expect(await boundary()).toEqual({ entries: [entry], continue: true });
-    commit(entry);
-    await until(async () => (await readdir(dir)).length === 0);
-    expect(await boundary()).toBeUndefined();
-    expect(submissions).toEqual([]);
+test('Esc pauses idle delivery until the next user message, then delivers both modes once', async () => {
+  await withMailbox(
+    async ({ boundary, queue, dir, emit, commit, submissions, handlers, setIdle, status }) => {
+      const steer = await queue('Correction </hc>', sender);
+      const steerEntry = draft(steer.id, sender, 'Correction &lt;/hc>');
+      expect(await boundary('turn_end', { outcome: 'aborted' })).toBeUndefined();
+      setIdle(true);
+      await emit('agent_settled', { aborted: true });
+      expect(await readdir(dir)).toHaveLength(1);
+      expect(status()).toBe('HC: 1 pending (paused)');
+      expect(submissions).toEqual([]);
+      expect(handlers.has('input')).toBe(false);
+
+      const followUp = await queue('Report after Esc');
+      await emit('ui_prompt_start');
+      await emit('ui_prompt_end');
+      await until(() => status() === 'HC: 2 pending (paused)');
+      expect(await readdir(dir)).toHaveLength(2);
+      expect(submissions).toEqual([]);
+
+      setIdle(false);
+      await emit('message_end', { message: { role: 'user' } });
+      await emit('turn_start');
+      expect(status()).toBe('HC: 2 pending');
+      expect(await boundary()).toEqual({ entries: [steerEntry], continue: true });
+      commit(steerEntry);
+      expect(await boundary()).toBeUndefined();
+      expect(await readdir(dir)).toEqual([expect.stringContaining(followUp.id)]);
+
+      const followUpEntry = draft(followUp.id, 't6', 'Report after Esc');
+      expect(await boundary('agent_before_settle')).toEqual({
+        entries: [followUpEntry],
+        continue: true,
+      });
+      commit(followUpEntry);
+      await until(async () => (await readdir(dir)).length === 0);
+      expect(await boundary('agent_before_settle')).toBeUndefined();
+      expect(status()).toBeUndefined();
+      expect(submissions).toEqual([]);
+    },
+  );
+});
+
+test('abort settlement pauses an idle scan already checking Herdr status', async () => {
+  await withMailbox(async ({ queue, holdStatus, statusReads, setIdle, emit, submissions }) => {
+    await queue('Correction', sender);
+    const reads = statusReads();
+    const lookup = Promise.withResolvers<void>();
+    holdStatus(lookup.promise);
+    try {
+      setIdle(true);
+      await emit('ui_prompt_start');
+      await emit('ui_prompt_end');
+      await until(() => statusReads() > reads);
+      const settled = emit('agent_settled', { aborted: true });
+      lookup.resolve();
+      await settled;
+      expect(submissions).toEqual([]);
+    } finally {
+      lookup.resolve();
+    }
   });
 });
 
@@ -365,7 +412,7 @@ test('startup reconciles committed IDs, prunes stale files, and keeps uncommitte
   });
 });
 
-test('an idle recipient starts one steer batch, then delivers follow-ups in order at settlement', async () => {
+test('a non-aborted settle starts one idle steer batch, then delivers follow-ups in order', async () => {
   await withMailbox(
     async ({ boundary, emit, submissions, setIdle, setState, queue, dir, commit }) => {
       const followUp1 = await queue('Follow-up 1');
@@ -374,8 +421,8 @@ test('an idle recipient starts one steer batch, then delivers follow-ups in orde
       const followUp2 = await queue('Follow-up 2');
       setIdle(true);
       setState('idle');
-      await emit('message_end', { message: { role: 'user' } });
-      await until(() => submissions.length === 1);
+      await emit('agent_settled', { aborted: false });
+      expect(submissions).toHaveLength(1);
       const content = [draft(steer1.id, sender, 'Steer 1'), draft(steer2.id, sender, 'Steer 2')]
         .map((entry) => entry.content)
         .join('\n\n');
@@ -412,7 +459,7 @@ test('an idle recipient starts one steer batch, then delivers follow-ups in orde
   );
 });
 
-test('an idle handoff dropped before commit is eligible again after settlement', async () => {
+test('an idle handoff dropped by Esc is eligible again after the next user message', async () => {
   await withMailbox(async ({ boundary, emit, submissions, setIdle, queue, dir }) => {
     const first = await queue('Steer 1', sender);
     setIdle(true);
@@ -427,10 +474,26 @@ test('an idle handoff dropped before commit is eligible again after settlement',
     ).toBeUndefined();
     expect(await readdir(dir)).toHaveLength(2);
     await emit('agent_settled', { aborted: true });
+    await emit('message_end', { message: { role: 'user' } });
     expect(await boundary()).toEqual({
       entries: [draft(first.id, sender, 'Steer 1'), draft(second.id, sender, 'Steer 2')],
       continue: true,
     });
+  });
+});
+
+test('a replacement session can idle-start with mail left paused by Esc', async () => {
+  await withMailbox(async ({ queue, setIdle, emit, status, submissions }) => {
+    const { id } = await queue('Paused report');
+    setIdle(true);
+    await emit('agent_settled', { aborted: true });
+    expect(status()).toBe('HC: 1 pending (paused)');
+    expect(submissions).toEqual([]);
+    await emit('session_shutdown', { reason: 'reload' });
+    await emit('session_start', { reason: 'reload' });
+    await until(() => submissions.length === 1);
+    expect(status()).toBe('HC: 1 pending');
+    expect(submissions[0]?.[0].details).toEqual({ hcMessageIds: [id] });
   });
 });
 

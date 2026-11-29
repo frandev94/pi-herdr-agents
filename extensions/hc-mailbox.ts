@@ -246,6 +246,7 @@ export function registerHcMailbox(
 ) {
   const hc = new HcClient(pi.exec.bind(pi));
   let prompts = 0;
+  let idlePaused = false;
   let mailbox:
     | {
         scan: (reason: Scan) => Promise<BoundaryResult | undefined>;
@@ -256,6 +257,8 @@ export function registerHcMailbox(
 
   pi.on('session_start', async (_event, ctx) => {
     if (!ctx.hasUI) return;
+    // A replacement session starts unpaused while keeping pending mailbox files.
+    idlePaused = false;
     const coreId = await hc.coreId();
     const terminal = await hc.get(address);
     const inboxName = terminalInboxName(terminal, address);
@@ -267,7 +270,7 @@ export function registerHcMailbox(
     let closed = false;
     let tail: Promise<BoundaryResult | undefined> = Promise.resolve(undefined);
     let wakeScheduled = false;
-    let pendingCount: number | undefined;
+    let inboxStatus: string | undefined;
     let reportedScanError = false;
     let statusDelay = scanInterval;
     let checkStatusAfter = 0;
@@ -313,9 +316,12 @@ export function registerHcMailbox(
           if (closed) return;
           const pending = await reconcile();
           if (closed) return;
-          if (pending.length !== pendingCount) {
-            pendingCount = pending.length;
-            ctx.ui.setStatus('hc-inbox', pendingCount ? `HC: ${pendingCount} pending` : undefined);
+          const status = pending.length
+            ? `HC: ${pending.length} pending${idlePaused ? ' (paused)' : ''}`
+            : undefined;
+          if (status !== inboxStatus) {
+            inboxStatus = status;
+            ctx.ui.setStatus('hc-inbox', status);
           }
           if (reason === 'settled') inFlight.clear();
           if (!pending.length || reason === 'ack') return;
@@ -330,7 +336,7 @@ export function registerHcMailbox(
                 boundary.context.pendingMessages.every(
                   (message) => message.role === 'custom' && message.customType === hcMessageType,
                 )
-              : ctx.isIdle() && !inFlight.size);
+              : !idlePaused && ctx.isIdle() && !inFlight.size);
           if (!eligible() || Date.now() < checkStatusAfter) return;
           const available = (mode: Mail['mode']) => {
             const messages = pending.filter((mail) => mail.mode === mode);
@@ -480,11 +486,14 @@ export function registerHcMailbox(
   });
   pi.on('turn_end', (event) => mailbox?.scan(event));
   pi.on('agent_before_settle', (event) => mailbox?.scan(event));
-  pi.on('agent_settled', async () => {
+  pi.on('agent_settled', async ({ aborted }) => {
+    if (aborted) idlePaused = true;
     await mailbox?.scan('settled');
   });
   pi.on('message_end', ({ message }) => {
-    if (message.role === 'user') mailbox?.wake();
+    if (message.role !== 'user') return;
+    idlePaused = false;
+    mailbox?.wake();
   });
   pi.on('session_shutdown', async ({ reason }) => {
     const previous = mailbox;
