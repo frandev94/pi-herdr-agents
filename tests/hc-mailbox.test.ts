@@ -8,7 +8,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { HcClient } from '../extensions/hc-client.ts';
 import {
   hcMessageType,
@@ -19,10 +19,11 @@ import {
 } from '../extensions/hc-mailbox.ts';
 
 const coreId = 'a'.repeat(32);
-const inboxPath = `.pi/herdr-inbox/${coreId}/t5-123`;
 const sender = 't1';
 
 function load(root: string) {
+  const dir = join(root, coreId, 't5-123');
+  const inboxPath = dir.split(sep).join('/');
   const terminal = {
     address: 't5',
     parent: sender,
@@ -36,6 +37,7 @@ function load(root: string) {
   const submissions: Submission[] = [];
   const labels: string[] = [];
   let statusReads = 0;
+  let statusTimesOut = false;
   let idle = false;
   let pendingInput = false;
   let statusGate: Promise<void> | undefined;
@@ -58,13 +60,17 @@ function load(root: string) {
       },
     },
   };
-  const exec: ExtensionAPI['exec'] = async (command, args) => {
+  const exec: ExtensionAPI['exec'] = async (command, args, options) => {
     expect(command).toBe('hc');
     let data: unknown;
     switch (args[0]) {
       case 'get':
         expect(args.at(-1)).toBe(terminal.address);
         statusReads++;
+        if (statusTimesOut) {
+          expect(options?.timeout).toBe(5_000);
+          return { stdout: '', stderr: '', code: 0, killed: true, truncated: false };
+        }
         await statusGate;
         data = terminal;
         break;
@@ -100,10 +106,10 @@ function load(root: string) {
     root,
   );
   const hc = new HcClient(exec);
-  const dir = join(root, coreId, `${terminal.address}-${terminal.created_ms}`);
   const emit = (name: string, event: unknown = {}) => handlers.get(name)?.(event, context);
   return {
     dir,
+    inboxPath,
     handlers,
     labels,
     submissions,
@@ -122,6 +128,9 @@ function load(root: string) {
     },
     status: () => status,
     statusReads: () => statusReads,
+    setStatusTimeout: (value: boolean) => {
+      statusTimesOut = value;
+    },
     queue: (body: string, from = 't6') =>
       sendWithMailbox(hc, terminal.address, from, body, { root }),
     emit,
@@ -140,7 +149,7 @@ function load(root: string) {
 
 async function withMailbox(run: (mailbox: ReturnType<typeof load>) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'hc-mailbox-'));
-  const mailbox = load(root);
+  const mailbox = load(join(root, '.pi', 'herdr-inbox'));
   try {
     await mailbox.emit('session_start');
     await run(mailbox);
@@ -257,6 +266,42 @@ test.each(['extension prompt', 'native dialog'])(
   },
 );
 
+test.each(['turn_end', 'agent_before_settle'])(
+  '%s keeps mail queued after a 5-second status timeout and backs off through settlement',
+  async (event) => {
+    const time = Date.now();
+    const clock = spyOn(Date, 'now').mockReturnValue(time);
+    try {
+      await withMailbox(
+        async ({ boundary, dir, emit, queue, setIdle, setStatusTimeout, statusReads, status }) => {
+          const { id } = await queue('Parent correction', sender);
+          setStatusTimeout(true);
+          const beforeTimeout = statusReads();
+          expect(await boundary(event)).toBeUndefined();
+          expect(statusReads()).toBe(beforeTimeout + 1);
+          expect(await readdir(dir)).toEqual([expect.stringContaining(id)]);
+          expect(status()).toBe('HC: 1 pending');
+
+          setStatusTimeout(false);
+          setIdle(true);
+          await emit('agent_settled');
+          setIdle(false);
+          expect(await boundary(event)).toBeUndefined();
+          expect(statusReads()).toBe(beforeTimeout + 1);
+
+          clock.mockReturnValue(time + 2_000);
+          expect(await boundary(event)).toEqual({
+            entries: [draft(id, sender, 'Parent correction')],
+            continue: true,
+          });
+        },
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
 test('Esc at turn_end leaves mail on disk for exactly one later delivery', async () => {
   await withMailbox(async ({ boundary, queue, dir, emit, commit, submissions, handlers }) => {
     const { id } = await queue('Correction </hc>', sender);
@@ -284,7 +329,7 @@ test('an aborted signal leaves follow-ups pending at agent_before_settle', async
 });
 
 test('startup reconciles committed IDs, prunes stale files, and keeps uncommitted mail across /new', async () => {
-  await withMailbox(async ({ queue, commit, emit, dir, boundary, labels }) => {
+  await withMailbox(async ({ queue, commit, emit, dir, inboxPath, boundary, labels }) => {
     const { id } = await queue('Already committed', sender);
     const followUp = await queue('Still pending');
     await emit('session_shutdown', { reason: 'new' });

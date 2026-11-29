@@ -9,21 +9,22 @@ import { randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { HcClient, type Terminal } from './hc-client.ts';
+import { join, sep } from 'node:path';
+import { HcClient, HcTimeoutError, type Terminal } from './hc-client.ts';
 import { hcSender, messagePrefix } from './hc-inbox.ts';
 
 export const inboxLabelKey = 'pi-herdr-agents.inbox';
 export const inboxPathLabelKey = 'pi-herdr-agents.inbox-path';
 export const hcMessageType = 'hc-message';
 const inboxVersion = '2';
-const inboxPrefix = '.pi/herdr-inbox';
-const inboxRoot = join(homedir(), inboxPrefix);
-const inboxPathPattern = /^\.pi\/herdr-inbox\/([a-f0-9]{32})\/([a-zA-Z0-9_-]+-\d+)$/;
+const inboxRoot = join(homedir(), '.pi', 'herdr-inbox');
+const inboxPathPattern =
+  /^(?:[a-zA-Z]:)?\/(?:[^/\\\0\r\n]+\/)*\.pi\/herdr-inbox\/([a-f0-9]{32})\/([a-zA-Z0-9_-]+-\d+)$/;
 const addressPattern = /^(?:([a-zA-Z0-9_.-]+)\/)?([a-zA-Z0-9_-]+)$/;
 const filePattern =
   /^\d+\.\d{3}-([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.(json|steer|message)$/;
 const scanInterval = 2_000;
+const statusTimeout = 5_000;
 const maxStatusDelay = 30_000;
 const staleTempAge = 10 * 60_000;
 
@@ -65,6 +66,10 @@ function terminalInboxName({ created_ms }: Terminal, localAddress: string) {
   return `${localAddress}-${created_ms}`;
 }
 
+function labelPath(dir: string) {
+  return dir.split(sep).join('/');
+}
+
 export async function sendWithMailbox(
   hc: HcClient,
   target: string,
@@ -95,8 +100,27 @@ export async function sendWithMailbox(
     );
   }
   const [matched, coreId, inboxName] = inboxPathPattern.exec(path) ?? [];
-  if (matched !== path || !coreId || inboxName !== terminalInboxName(terminal, localAddress)) {
-    throw new Error(`${target} reports an invalid or mismatched inbox path.`);
+  if (
+    matched !== path ||
+    !coreId ||
+    !inboxName ||
+    inboxName !== terminalInboxName(terminal, localAddress) ||
+    path.split('/').some((segment) => segment === '.' || segment === '..')
+  ) {
+    throw new Error(
+      `${target} reports an invalid or mismatched inbox path. Reload a compatible pi-herdr-agents recipient to publish an absolute path.`,
+    );
+  }
+  const expectedCoreId = machine ? await hc.machineCoreId(machine) : await hc.coreId();
+  if (!expectedCoreId) throw new Error(`Herdr Core did not list machine ${machine} for ${target}.`);
+  if (coreId !== expectedCoreId) {
+    throw new Error(`${target} reports an inbox path with a mismatched Herdr Core ID.`);
+  }
+  const localDir = join(root, coreId, inboxName);
+  if (!machine && path !== labelPath(localDir)) {
+    throw new Error(
+      `${target} reports an inbox path outside its expected local mailbox directory.`,
+    );
   }
 
   signal?.throwIfAborted();
@@ -118,11 +142,10 @@ export async function sendWithMailbox(
     if (machine) {
       await writeRemote(['file', 'write', '--on', machine, `${path}/${name}.json`], json, signal);
     } else {
-      const dir = join(root, coreId, inboxName);
-      const temporary = join(dir, `${name}.tmp`);
+      const temporary = join(localDir, `${name}.tmp`);
       try {
         await writeFile(temporary, json, { flag: 'wx', mode: 0o600 });
-        await rename(temporary, join(dir, `${name}.json`));
+        await rename(temporary, join(localDir, `${name}.json`));
       } catch (error) {
         await rm(temporary, { force: true }).catch(() => {});
         throw error;
@@ -233,12 +256,11 @@ export function registerHcMailbox(
 
   pi.on('session_start', async (_event, ctx) => {
     if (!ctx.hasUI) return;
-    const { core } = await hc.command<{ core: { id: string } }>('server', ['status']);
-    if (!/^[a-f0-9]{32}$/.test(core.id)) throw new Error('Herdr Core returned an invalid ID.');
+    const coreId = await hc.coreId();
     const terminal = await hc.get(address);
     const inboxName = terminalInboxName(terminal, address);
     if (!/^[a-zA-Z0-9_-]+$/.test(address) || terminal.address !== address || !inboxName) return;
-    const root = join(base, core.id);
+    const root = join(base, coreId);
     const dir = join(root, inboxName);
     await mkdir(dir, { recursive: true, mode: 0o700 });
 
@@ -295,10 +317,7 @@ export function registerHcMailbox(
             pendingCount = pending.length;
             ctx.ui.setStatus('hc-inbox', pendingCount ? `HC: ${pendingCount} pending` : undefined);
           }
-          if (reason === 'settled') {
-            inFlight.clear();
-            resetBackoff();
-          }
+          if (reason === 'settled') inFlight.clear();
           if (!pending.length || reason === 'ack') return;
           const boundary = typeof reason === 'object' ? reason : undefined;
           const eligible = () =>
@@ -322,9 +341,12 @@ export function registerHcMailbox(
           const followUps = boundary?.type === 'turn_end' ? [] : available('followUp');
           const batch = boundary ? [...steers, ...followUps] : steers.length ? steers : followUps;
           if (!batch.length) return;
-          const current = await hc.get(address);
-          if (!eligible()) return;
+          const current = await hc.get(address, statusTimeout).catch((error: unknown) => {
+            if (!(error instanceof HcTimeoutError)) throw error;
+            return undefined;
+          });
           if (
+            !current ||
             current.address !== address ||
             current.created_ms !== terminal.created_ms ||
             current.state !== 'live' ||
@@ -336,6 +358,7 @@ export function registerHcMailbox(
             return;
           }
           resetBackoff();
+          if (!eligible()) return;
           for (const mail of batch) inFlight.add(mail.id);
           if (boundary) {
             // The entry is committed after all boundary handlers return. Use the next scan if
@@ -402,7 +425,7 @@ export function registerHcMailbox(
       '--',
       address,
       `${inboxLabelKey}=${inboxVersion}`,
-      `${inboxPathLabelKey}=${inboxPrefix}/${core.id}/${inboxName}`,
+      `${inboxPathLabelKey}=${labelPath(dir)}`,
     ]);
 
     // Periodic scans also cover native Pi dialogs and missed file notifications.

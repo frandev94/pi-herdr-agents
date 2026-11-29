@@ -148,13 +148,10 @@ export function registerHcTools(
   // Other machines know this one by its core ID, so messages to them carry it.
   let coreId: Promise<string> | undefined;
   const globalAddress = (hc: HcClient) =>
-    (coreId ??= hc
-      .command<{ core: { id: string } }>('server', ['status'])
-      .then(({ core }) => core.id)
-      .catch((error) => {
-        coreId = undefined;
-        throw error;
-      })).then((id) => `${id}/${address}`);
+    (coreId ??= hc.coreId().catch((error) => {
+      coreId = undefined;
+      throw error;
+    })).then((id) => `${id}/${address}`);
 
   function checkScope(agent: string | undefined) {
     const scope = getScope?.();

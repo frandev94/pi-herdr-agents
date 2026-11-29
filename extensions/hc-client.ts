@@ -54,6 +54,8 @@ export class HcError extends Error {
   }
 }
 
+export class HcTimeoutError extends Error {}
+
 function canReceive(terminal: Terminal) {
   return (
     terminal.state === 'live' &&
@@ -83,7 +85,7 @@ export class HcClient {
     this.signal?.throwIfAborted();
     if (result.truncated) throw new Error(`hc ${command} exceeded its output limit.`);
     if (result.killed)
-      throw new Error(`hc ${command} timed out. Check the terminal before retrying.`);
+      throw new HcTimeoutError(`hc ${command} timed out. Check the terminal before retrying.`);
     if (result.code !== 0) {
       throw new HcError(
         result.code,
@@ -97,8 +99,22 @@ export class HcClient {
     }
   }
 
-  get(address: string) {
-    return this.command<Terminal>('get', ['--', address]);
+  get(address: string, timeout?: number) {
+    return this.command<Terminal>('get', ['--', address], timeout);
+  }
+
+  async coreId() {
+    const { core } = await this.command<{ core: { id: string } }>('server', ['status']);
+    if (!/^[a-f0-9]{32}$/.test(core.id)) throw new Error('Herdr Core returned an invalid ID.');
+    return core.id;
+  }
+
+  async machineCoreId(prefix: string) {
+    const { machines } = await this.command<{ machines: { name: string; id: string }[] }>(
+      'machine',
+      ['ls'],
+    );
+    return machines.find(({ name, id }) => name === prefix || id === prefix)?.id;
   }
 
   run(args: string[]) {

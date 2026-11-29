@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { registerHcHealth, runError } from '../extensions/hc-health.ts';
 import { inboxLabelKey, inboxPathLabelKey } from '../extensions/hc-mailbox.ts';
 
@@ -12,10 +12,6 @@ const parent = {
   created_ms: 123,
   state: 'live',
   status: { app: 'pi', state: 'blocked' },
-  labels: {
-    [inboxLabelKey]: '2',
-    [inboxPathLabelKey]: `.pi/herdr-inbox/${coreId}/t1-123`,
-  },
 };
 
 function load(
@@ -24,15 +20,19 @@ function load(
 ) {
   const handlers = new Map<string, (event: unknown) => unknown>();
   const calls: string[][] = [];
+  const labels = inboxRoot && {
+    [inboxLabelKey]: '2',
+    [inboxPathLabelKey]: join(inboxRoot, coreId, 't1-123').split(sep).join('/'),
+  };
   registerHcHealth(
     {
       exec: async (_command: string, args: string[]) => {
         calls.push(args);
-        if (args[0] !== 'get') throw new Error(`Unexpected ${args[0]}`);
+        if (args[0] !== 'get' && args[0] !== 'server') throw new Error(`Unexpected ${args[0]}`);
+        const terminal =
+          args.at(-1) === self.address ? { ...self, state: 'live' } : { ...parent, labels };
         return {
-          stdout: JSON.stringify(
-            args.at(-1) === self.address ? { ...self, state: 'live' } : parent,
-          ),
+          stdout: JSON.stringify(args[0] === 'server' ? { core: { id: coreId } } : terminal),
           stderr: '',
           code: 0,
           killed: false,
@@ -50,10 +50,11 @@ function load(
 
 async function withInbox(run: (inbox: ReturnType<typeof load>, dir: string) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'hc-health-inbox-'));
-  const dir = join(root, coreId, 't1-123');
+  const inbox = join(root, '.pi', 'herdr-inbox');
+  const dir = join(inbox, coreId, 't1-123');
   try {
     await mkdir(dir, { recursive: true });
-    await run(load({ address: 't5', name: 'reviewer', parent: 't1' }, root), dir);
+    await run(load({ address: 't5', name: 'reviewer', parent: 't1' }, inbox), dir);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

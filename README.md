@@ -81,11 +81,11 @@ The `pi-herdr-agents.session` label, updated at each session start, lets `hc_ren
 
 ### `hc_send`
 
-Queue a message for the parent, a direct child, a sibling, or a peer. `hc_send` returns `{"target": "t7", "queued": true, "id": "…"}` once the message is stored on the recipient's machine. A queued message needs no retry. Every recipient must run this version of pi-herdr-agents. Cross-machine messages require Herdr Core's `hc file write --on` command.
+Queue a message for the parent, a direct child, a sibling, or a peer. `hc_send` returns `{"target": "t7", "queued": true, "id": "…"}` once the message is stored on the recipient's machine. A queued message needs no retry. Every recipient must run this version of pi-herdr-agents. Cross-machine messages use Herdr Core's `hc file write --on` command with the recipient's absolute mailbox path. The sender checks that the path names the target terminal and its Herdr Core.
 
 The recipient handles queued user input first, including steering and follow-ups. Mail waits while a dialog is open. An unsent draft can stay in the editor while Pi delivers mail. During a run, messages from the parent can steer at the next turn boundary after any tool calls finish. Messages from children, siblings, and peers wait until the run would otherwise end. An eligible idle recipient can start a run with all pending steering messages, or all pending follow-ups if there is no steering. Each mode preserves mailbox order.
 
-Pi appends mailbox messages directly to the session and clears each file once its entry is committed. If Esc interrupts a run before delivery, the message stays queued and the editor keeps the user's input. Pending mail follows the terminal across `/new`, `/resume`, and `/reload`. The footer shows how many messages are pending. When Herdr reports a native Pi dialog as blocked, the status check backs off up to 30 seconds. A normal Pi exit clears the inbox, and startup removes inboxes for closed terminals on the same Herdr Core.
+Pi appends mailbox messages directly to the session and clears each file once its entry is committed. If Esc interrupts a run before delivery, the message stays queued and the editor keeps the user's input. Pending mail follows the terminal across `/new`, `/resume`, and `/reload`. The footer shows how many messages are pending. Herdr status checks time out after five seconds. A blocked status or a timeout delays the next check, with a backoff of up to 30 seconds. A normal Pi exit clears the inbox, and startup removes inboxes for closed terminals on the same Herdr Core.
 
 When a message to a sibling cannot be queued, for example because the sibling has exited, the tool fails and the extension tries to queue a notice for the parent.
 
