@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 - Queue `hc_send` messages for blocked local recipients, including children, siblings, and peers.
 - Preserve steering for parent messages and deliver earlier inbox messages first within each delivery mode.
