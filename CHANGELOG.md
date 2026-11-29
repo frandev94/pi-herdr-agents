@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.1
 
 - `hc_subagent` and `hc_renew` no longer give up early when messages typed into the parent end their waits. They wait for the first task's delivery for up to 90 seconds in total, with at least one second between waits that return at once.
 - `hc_renew` sends the task right away when the new session is already idle, instead of waiting for the previous session's turn.
