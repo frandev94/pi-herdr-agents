@@ -45,7 +45,9 @@ A *managed direct child* is a terminal this agent started with `hc_subagent`. To
 
 ### `hc_subagent`
 
-Start an interactive Pi child in a new hc terminal and deliver its first task once Pi is idle. Unlike the blocking `subagent` tool from `pi-subagents`, `hc_subagent` is non-blocking: it returns once the task is delivered, and the child reports back with `hc_send`.
+Start an interactive Pi child in a new hc terminal and deliver its first task once Pi is idle. `hc_subagent` returns when the task is delivered, and the child reports back with `hc_send`.
+
+After task delivery, continue with independent work or end your turn. The child’s report arrives as a follow-up after your run ends and can start your next turn when Pi is idle. Waiting with `sleep`, `hc wait`, or repeated `hc_agents` or `hc_read` calls delays the report. The `next` result field summarizes this guidance.
 
 | Parameter | Description |
 | --- | --- |
@@ -70,7 +72,7 @@ The result holds the child’s `terminal` and a `first_message` delivery status.
 
 ### `hc_renew`
 
-Give a finished child a new task in a fresh Pi session. The extension types `/new` into the child with `hc keys`, waits until the child reports a new session, and then sends the task. The process, terminal, address, pane, agent, and model stay. The result has the same shape as `hc_subagent`’s.
+Give a finished child a new task in a fresh Pi session. The extension types `/new` into the child with `hc keys`, waits until the child reports a new session, and then sends the task. The process, terminal, address, pane, agent, and model stay. The result has the same shape as `hc_subagent`’s, including its `next` guidance. The child’s report follows the same delivery rules.
 
 | Parameter | Description |
 | --- | --- |
@@ -96,7 +98,7 @@ When a message to a sibling cannot be queued, for example because the sibling ha
 
 ### `hc_agents`
 
-List the hc addresses and statuses of this agent, its parent, its direct children, its siblings, and, for a root terminal, its peers.
+List the hc addresses and statuses of this agent, its parent, its direct children, its siblings, and, for a root terminal, its peers. Check a child’s progress when the user asks, a blocked or error notice arrives, or the child has been silent much longer than expected.
 
 | Parameter | Description |
 | --- | --- |
@@ -112,7 +114,7 @@ List terminals visible to Herdr Core, including those on connected machines. Ret
 
 ### `hc_read`
 
-Read a managed direct child or a peer: its recent conversation or its screen.
+Read the recent conversation or screen of a managed direct child or a peer. Use `hc_read` for the same child progress checks as `hc_agents`, or to diagnose a failed delivery.
 
 | Parameter | Description |
 | --- | --- |

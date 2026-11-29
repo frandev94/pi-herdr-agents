@@ -41,6 +41,12 @@ const reservedLabel = agentLabel.split('=')[0];
 const placementLabels = ['herdr.space', 'herdr.tab'];
 const startAttempts = 3;
 const startWaitSeconds = 30;
+const delegationGuideline =
+  'Do not wait for a child with sleep, hc wait, or repeated hc_agents or hc_read calls. Continue with independent work or end your turn. The child’s report arrives as a follow-up after your run ends and starts your next turn when you are idle.';
+const delegationNext =
+  'Once the task is delivered, continue with independent work or end your turn so the child’s follow-up can start your next turn.';
+const childProgressGuideline =
+  'Check a child’s progress only when the user asks, a blocked or error notice arrives, or the child has been silent much longer than expected.';
 type Tab = 'hidden' | 'new' | 'shared' | 'self';
 
 function result<T>(data: T) {
@@ -295,6 +301,7 @@ export function registerHcTools(
     description:
       'List this terminal, its parent, and its direct children and siblings started by hc_subagent, with their addresses and statuses. A root terminal also lists its peers: other root Pi sessions running this extension, on this machine or a connected one. state is live or finished; status is what Pi reports: idle, working, done, blocked, or error.',
     promptSnippet: 'List your HC parent, children, siblings, and peers with addresses and statuses',
+    promptGuidelines: [childProgressGuideline],
     parameters: Type.Object({ include_finished: includeFinishedParam }),
     async execute(_id, { include_finished = false }, signal) {
       const { self, parent, children, siblings, peers } = await client(signal).family(address);
@@ -329,7 +336,7 @@ export function registerHcTools(
       'Start an interactive Pi child in its own Herdr Core terminal and send it a task. Returns once the task is delivered, without waiting for the work. The child reports back later with hc_send. If first_message.sent is not true or first_message.started is false, inspect the child with hc_read before retrying.',
     promptSnippet: 'Delegate a task to a Pi child in its own terminal without waiting for it',
     promptGuidelines: [
-      'hc_subagent does not wait for the work. After delegating, continue with independent work or end your turn. Child reports arrive later as HC agent messages, so do not poll children with hc_read.',
+      delegationGuideline,
       'Use the address hc_subagent returns for later calls about that child. For the next task, reuse a finished child with hc_renew when its agent and model fit, and close children you no longer need with hc_rm.',
     ],
     parameters: Type.Object({
@@ -440,7 +447,7 @@ export function registerHcTools(
       }
       const terminal = await pending;
       const started = await startTask(hc, terminal.address, message, signal);
-      return result({ ...started, terminal: started.terminal ?? terminal });
+      return result({ ...started, terminal: started.terminal ?? terminal, next: delegationNext });
     },
   });
 
@@ -450,6 +457,7 @@ export function registerHcTools(
     description:
       'Start a fresh Pi session in a finished direct child and send it a new task. The child keeps its terminal, address, pane, agent, and model, but not its previous conversation. Only an idle or done child can be renewed. Returns once the task is delivered, like hc_subagent.',
     promptSnippet: 'Reuse a finished child for a new task in a fresh session',
+    promptGuidelines: [delegationGuideline],
     parameters: Type.Object({ target: childParam, task: taskParam }),
     async execute(_id, { target, task }, signal) {
       const message = text(task);
@@ -487,10 +495,15 @@ export function registerHcTools(
             reason:
               'The child did not start a new session. Inspect its terminal with hc_read; its editor may have held a draft.',
           },
+          next: delegationNext,
         });
       }
       const started = await startTask(hc, child.address, message, signal);
-      return result({ ...started, terminal: started.terminal ?? summarizeTerminal(current) });
+      return result({
+        ...started,
+        terminal: started.terminal ?? summarizeTerminal(current),
+        next: delegationNext,
+      });
     },
   });
 
@@ -554,6 +567,7 @@ export function registerHcTools(
     description:
       'Read a direct child or a peer: its recent conversation or its screen, with its state (live or finished) and status (idle, working, done, blocked, or error). Use it to check a child that is not reporting, to diagnose a failed delivery, or to see what a peer has been doing.',
     promptSnippet: 'Read a child’s or peer’s conversation or screen',
+    promptGuidelines: [childProgressGuideline],
     parameters: Type.Object({
       target: peerAddressParam('Address of a direct child or a peer, as listed by hc_agents.'),
       source: Type.Optional(

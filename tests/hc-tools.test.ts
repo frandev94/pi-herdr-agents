@@ -29,6 +29,8 @@ const sibling = { ...self, address: 't3', agent: 'pi', status: 'done' };
 const unrelated = { ...sibling, address: 't4', parent: 't8' };
 const child = { ...self, address: 't5', parent: self.address };
 const delegationTools = 'hc_subagent,hc_renew,hc_read,hc_stop,hc_rm';
+const delegationNext =
+  'Once the task is delivered, continue with independent work or end your turn so the child’s follow-up can start your next turn.';
 const childSessionSlug = (cwd: string) =>
   `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
 
@@ -53,11 +55,12 @@ function register(
     inboxRoot,
     writeRemote,
   );
-  return (name: string, params: Record<string, unknown>) =>
+  const invoke = (name: string, params: Record<string, unknown>) =>
     tools.get(name)!.execute('test', params, undefined, undefined, {
       cwd,
       sessionManager: { getSessionDir: () => sessionDir },
     } as unknown as ExtensionToolContext);
+  return Object.assign(invoke, { tools });
 }
 
 const env =
@@ -68,6 +71,27 @@ const env =
 function stdout(data: unknown) {
   return { stdout: JSON.stringify(data), stderr: '', code: 0, killed: false, truncated: false };
 }
+
+test('delegation guidelines explain follow-up delivery and discourage polling', () => {
+  const { tools } = register(async () => {
+    throw new Error('Unexpected CLI call');
+  });
+  for (const name of ['hc_subagent', 'hc_renew']) {
+    const guidelines = tools.get(name)!.promptGuidelines?.join(' ');
+    expect(guidelines).toContain(
+      'Do not wait for a child with sleep, hc wait, or repeated hc_agents or hc_read calls.',
+    );
+    expect(guidelines).toContain('Continue with independent work or end your turn.');
+    expect(guidelines).toContain(
+      'a follow-up after your run ends and starts your next turn when you are idle.',
+    );
+  }
+  for (const name of ['hc_agents', 'hc_read']) {
+    expect(tools.get(name)!.promptGuidelines?.join(' ')).toContain(
+      'only when the user asks, a blocked or error notice arrives, or the child has been silent much longer than expected.',
+    );
+  }
+});
 
 test('hc_ls returns the CLI listing and includes finished terminals on request', async () => {
   const finished = { ...unrelated, state: 'finished' };
@@ -156,6 +180,7 @@ test('hc_subagent launches an interactive child and waits for idle before sendin
   expect(output.details).toMatchObject({
     terminal: { address: 't5' },
     first_message: { sent: true, started: true },
+    next: delegationNext,
   });
 });
 
@@ -416,6 +441,7 @@ test('hc_subagent preserves the child address when startup is blocked', async ()
   ).toMatchObject({
     terminal: { address: 't5', status: 'blocked' },
     first_message: { sent: false, reason: expect.stringContaining('hc_read') },
+    next: delegationNext,
   });
 });
 
@@ -762,7 +788,11 @@ test('hc_renew types /new, waits for a new session, and sends the new task', asy
   session = 's1';
   status = 'idle';
   const output = await invoke('hc_renew', { target: child.address, task: 'Next unit' });
-  expect(output.details).toMatchObject({ first_message: { sent: true } });
+  expect(output.details).toMatchObject({
+    terminal: { address: child.address },
+    first_message: { sent: true, started: true },
+    next: delegationNext,
+  });
   expect(calls).toEqual([
     ['keys', '--json', '--', 't5', '/', 'n', 'e', 'w', 'enter'],
     ['send', '--json', '--if', 'idle', '--', 't5', expect.stringContaining('Next unit')],

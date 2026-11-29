@@ -7,6 +7,7 @@
 - Show the mailbox count and delivery state in a Herdr Inbox widget above the editor.
 - Display delivered HC messages in Pi's user-message style with an `[hc-message]` label.
 - Limit mailbox status checks to five seconds. A timeout leaves messages queued and backs off before the next check.
+- Add `next` guidance to `hc_subagent` and `hc_renew` results and discourage polling children while their follow-up reports wait for the parent’s run to end.
 - Breaking change. All `hc_send` recipients must upgrade to this version of pi-herdr-agents. Cross-machine sends require `hc file write --on`.
 
 ## 0.10.0
