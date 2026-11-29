@@ -39,7 +39,7 @@ interface Mail {
 
 type PendingMail = Omit<Mail, 'sentAt'>;
 type Boundary = TurnEndEvent | AgentBeforeSettleEvent;
-type Scan = Boundary | 'idle' | 'ack' | 'settled';
+type Scan = Boundary | 'idle' | 'ack' | { type: 'settled'; run: number };
 export type RemoteMailboxWriter = (
   args: string[],
   json: string,
@@ -244,11 +244,13 @@ export function registerHcMailbox(
   pi: Pick<ExtensionAPI, 'exec' | 'on' | 'sendMessage' | 'registerMessageRenderer'>,
   address: string,
   base = inboxRoot,
+  watchInbox: typeof watch | null = watch,
 ) {
   pi.registerMessageRenderer(hcMessageType, renderHcMessage);
   const hc = new HcClient(pi.exec.bind(pi));
   let prompts = 0;
   let idlePaused = false;
+  let run = 0;
   let mailbox:
     | {
         scan: (reason: Scan) => Promise<BoundaryResult | undefined>;
@@ -262,6 +264,7 @@ export function registerHcMailbox(
     if (!ctx.hasUI) return;
     // A replacement session starts unpaused while keeping pending mailbox files.
     idlePaused = false;
+    run = 0;
     const coreId = await hc.coreId();
     const terminal = await hc.get(address);
     const inboxName = terminalInboxName(terminal, address);
@@ -277,7 +280,7 @@ export function registerHcMailbox(
     let statusDelay = scanInterval;
     let checkStatusAfter = 0;
     let lastStatusBlocked = false;
-    const inFlight = new Set<string>();
+    const inFlight = new Map<string, number>();
 
     let pendingCount = 0;
     let shownState: 'paused' | 'blocked' | 'pending' | undefined;
@@ -360,9 +363,14 @@ export function registerHcMailbox(
           const pending = await reconcile();
           if (closed) return;
           updateWidget(pending.length);
-          if (reason === 'settled') inFlight.clear();
+          const event = typeof reason === 'object' ? reason : undefined;
+          if (event?.type === 'settled') {
+            for (const [id, handoffRun] of inFlight) {
+              if (handoffRun <= event.run) inFlight.delete(id);
+            }
+          }
           if (!pending.length || reason === 'ack') return;
-          const boundary = typeof reason === 'object' ? reason : undefined;
+          const boundary = event?.type === 'settled' ? undefined : event;
           const eligible = () =>
             !closed &&
             !prompts &&
@@ -406,7 +414,9 @@ export function registerHcMailbox(
           resetBackoff();
           updateWidget();
           if (!eligible()) return;
-          for (const mail of batch) inFlight.add(mail.id);
+          // An idle handoff belongs to the next run even if Pi defers it during settlement.
+          const handoffRun = boundary ? run : run + 1;
+          for (const mail of batch) inFlight.set(mail.id, handoffRun);
           if (boundary) {
             // The entry is committed after all boundary handlers return. Use the next scan if
             // another extension is still handling the boundary when this check runs.
@@ -483,10 +493,10 @@ export function registerHcMailbox(
     // Periodic scans also cover native Pi dialogs and missed file notifications.
     let watcher: FSWatcher | undefined;
     try {
-      watcher = watch(dir, { persistent: false }, (_event, file) => {
+      watcher = watchInbox?.(dir, { persistent: false }, (_event, file) => {
         if (!file || filePattern.test(file)) wake();
       });
-      watcher.on('error', () => watcher?.close());
+      watcher?.on('error', () => watcher?.close());
     } catch {
       // The periodic scan also works on file systems without a watcher.
     }
@@ -529,6 +539,9 @@ export function registerHcMailbox(
     prompts = Math.max(0, prompts - 1);
     mailbox?.wake(true);
   });
+  pi.on('agent_start', () => {
+    run++;
+  });
   pi.on('turn_start', async () => {
     await mailbox?.scan('ack');
   });
@@ -539,7 +552,7 @@ export function registerHcMailbox(
       idlePaused = true;
       mailbox?.refreshWidget();
     }
-    await mailbox?.scan('settled');
+    await mailbox?.scan({ type: 'settled', run });
   });
   pi.on('message_end', ({ message }) => {
     if (message.role !== 'user') return;

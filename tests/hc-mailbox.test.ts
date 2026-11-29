@@ -124,6 +124,7 @@ function load(root: string) {
     } as unknown as ExtensionAPI,
     terminal.address,
     root,
+    null,
   );
   const hc = new HcClient(exec);
   const emit = (name: string, event: unknown = {}) => handlers.get(name)?.(event, context);
@@ -178,6 +179,7 @@ async function withMailbox(run: (mailbox: ReturnType<typeof load>) => Promise<vo
   const mailbox = load(join(root, '.pi', 'herdr-inbox'));
   try {
     await mailbox.emit('session_start');
+    await mailbox.emit('turn_start');
     await run(mailbox);
   } finally {
     await mailbox.emit('session_shutdown', { reason: 'quit' });
@@ -508,9 +510,32 @@ test('startup reconciles committed IDs, prunes stale files, and keeps uncommitte
   });
 });
 
+test('settlement keeps an idle handoff made after the previous run ended', async () => {
+  await withMailbox(async ({ dir, emit, queue, setIdle, submissions, commit }) => {
+    await emit('agent_start');
+    await queue('Next run', sender);
+    // Pi reports idle before it dispatches agent_settled and defers mailbox-triggered runs.
+    setIdle(true);
+    await emit('ui_prompt_start');
+    await emit('ui_prompt_end');
+    await until(() => submissions.length === 1);
+
+    await emit('agent_settled', { aborted: false });
+    expect(submissions).toHaveLength(1);
+    expect(await readdir(dir)).toHaveLength(1);
+
+    setIdle(false);
+    await emit('agent_start');
+    commit({ type: 'custom_message', ...submissions[0]![0] });
+    await emit('turn_start');
+    expect(await readdir(dir)).toEqual([]);
+  });
+});
+
 test('a non-aborted settle starts one idle steer batch, then delivers follow-ups in order', async () => {
   await withMailbox(
     async ({ boundary, emit, submissions, setIdle, setState, queue, dir, commit }) => {
+      await emit('agent_start');
       const followUp1 = await queue('Follow-up 1');
       const steer1 = await queue('Steer 1', sender);
       const steer2 = await queue('Steer 2', sender);
@@ -548,6 +573,7 @@ test('a non-aborted settle starts one idle steer batch, then delivers follow-ups
       }
       setIdle(false);
       setState('working');
+      await emit('agent_start');
       commit({ type: 'custom_message', ...submissions[0]![0] });
       expect(await boundary()).toBeUndefined();
       expect((await readdir(dir)).sort()).toEqual([
@@ -566,12 +592,13 @@ test('a non-aborted settle starts one idle steer batch, then delivers follow-ups
 });
 
 test('an idle handoff dropped by Esc is eligible again after the next user message', async () => {
-  await withMailbox(async ({ boundary, emit, submissions, setIdle, queue, dir }) => {
+  await withMailbox(async ({ boundary, emit, submissions, setIdle, queue, dir, commit }) => {
     const first = await queue('Steer 1', sender);
     setIdle(true);
     await emit('message_end', { message: { role: 'user' } });
     await until(() => submissions.length === 1);
     setIdle(false);
+    await emit('agent_start');
     const second = await queue('Steer 2', sender);
     expect(
       await boundary('turn_end', {
@@ -579,12 +606,18 @@ test('an idle handoff dropped by Esc is eligible again after the next user messa
       }),
     ).toBeUndefined();
     expect(await readdir(dir)).toHaveLength(2);
+    setIdle(true);
     await emit('agent_settled', { aborted: true });
+    expect(submissions).toHaveLength(1);
+    setIdle(false);
+    await emit('agent_start');
     await emit('message_end', { message: { role: 'user' } });
-    expect(await boundary()).toEqual({
-      entries: [draft(first.id, sender, 'Steer 1'), draft(second.id, sender, 'Steer 2')],
-      continue: true,
-    });
+    const entries = [draft(first.id, sender, 'Steer 1'), draft(second.id, sender, 'Steer 2')];
+    expect(await boundary()).toEqual({ entries, continue: true });
+    for (const entry of entries) commit(entry);
+    await emit('turn_start');
+    expect(await readdir(dir)).toEqual([]);
+    expect(await boundary()).toBeUndefined();
   });
 });
 
