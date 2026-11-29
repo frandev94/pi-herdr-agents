@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { childPiArgs } from '../extensions/agent-profiles.ts';
-import { inboxLabelKey } from '../extensions/hc-mailbox.ts';
+import { inboxLabelKey, steeringInboxLabelKey } from '../extensions/hc-mailbox.ts';
 import { childSessionDir, registerHcTools } from '../extensions/hc-tools.ts';
 
 const workspace = process.cwd();
@@ -1035,6 +1035,7 @@ test('hc_send queues a child report when the parent becomes blocked during deliv
     delete (target.labels as Record<string, string>)[inboxLabelKey];
     await expect(invoke('hc_send', { message: 'Legacy parent' })).rejects.toThrow('t1 is blocked');
     expect(await readdir(dir)).toEqual(files);
+    await rm(join(dir, files[0]!));
 
     target.labels[inboxLabelKey] = '1';
     target.status = { app: 'pi', state: 'working' };
@@ -1042,9 +1043,9 @@ test('hc_send queues a child report when the parent becomes blocked during deliv
     const replacementDir = join(root, 't1-124');
     await mkdir(replacementDir);
     await expect(invoke('hc_send', { message: 'Report for the old parent' })).rejects.toThrow(
-      'The parent terminal t1 changed before the report could be queued.',
+      'The terminal t1 changed before the message could be queued.',
     );
-    expect(await readdir(dir)).toEqual(files);
+    expect(await readdir(dir)).toEqual([]);
     expect(await readdir(replacementDir)).toEqual([]);
 
     target.status = { app: 'pi', state: 'working' };
@@ -1062,6 +1063,117 @@ test('hc_send queues a child report when the parent becomes blocked during deliv
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('hc_send checks for earlier steering again before retrying a direct send', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hc-tools-inbox-'));
+  const dir = join(root, `${child.address}-123`);
+  const target = {
+    ...child,
+    created_ms: 123,
+    status: { app: 'pi', state: 'idle' },
+    labels: { [inboxLabelKey]: '1', [steeringInboxLabelKey]: '1' },
+  };
+  // A future filename also checks that a clock change cannot put the new message ahead of it.
+  const earlierFile = '3000000000000.000-earlier.steer';
+  let directAttempts = 0;
+  const invoke = register(
+    async (_command, args) => {
+      switch (args[0]) {
+        case 'ls':
+          return stdout({ terminals: [child] });
+        case 'get':
+          if (args.at(-1) === self.address) return stdout(self);
+          if (args.at(-1) === parent.address) return stdout(parent);
+          return stdout(target);
+        case 'send':
+          directAttempts++;
+          expect(directAttempts).toBe(1);
+          await writeFile(join(dir, earlierFile), 'Earlier correction');
+          target.status.state = 'working';
+          return { ...stdout({ reason: 'status_mismatch' }), code: 10 };
+        default:
+          throw new Error(`Unexpected ${args[0]}`);
+      }
+    },
+    workspace,
+    '',
+    root,
+  );
+  try {
+    await mkdir(dir);
+    const result = await invoke('hc_send', { target: child.address, message: 'Later correction' });
+    expect(result.details).toEqual({ target: child.address, queued: true, sent: false });
+    expect(directAttempts).toBe(1);
+    const files = (await readdir(dir)).sort();
+    expect(files).toHaveLength(2);
+    expect(files[0]).toBe(earlierFile);
+    expect(await readFile(join(dir, files[1]!), 'utf8')).toContain('Later correction');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  [self, child, '.steer'],
+  [self, sibling, '.message'],
+  [root, { ...root, address: 't7' }, '.message'],
+  [root, { ...root, address: 'm5/t7' }, null],
+] as const)(
+  'hc_send applies mailbox fallback by sender and recipient',
+  async (sender, target, suffix) => {
+    const inbox = await mkdtemp(join(tmpdir(), 'hc-tools-inbox-'));
+    const dir = join(inbox, `${target.address}-123`);
+    const labels: Record<string, string> = { [inboxLabelKey]: '1' };
+    const blocked = {
+      ...target,
+      created_ms: 123,
+      status: { app: 'pi', state: 'blocked' },
+      labels,
+    };
+    const invoke = register(
+      async (_command, args) => {
+        switch (args[0]) {
+          case 'get':
+            if (args.at(-1) === sender.address) return stdout(sender);
+            if (args.at(-1) === parent.address) return stdout(parent);
+            return stdout(blocked);
+          case 'ls':
+            return stdout({ terminals: [target] });
+          case 'server':
+            return stdout({ core: { id: 'core-m4' } });
+          default:
+            throw new Error(`Unexpected ${args[0]}`);
+        }
+      },
+      workspace,
+      '',
+      inbox,
+    );
+    const send = () => invoke('hc_send', { target: target.address, message: 'Please review' });
+    try {
+      if (!suffix) {
+        await expect(send()).rejects.toThrow(`${target.address} is blocked`);
+        expect(await readdir(inbox)).toEqual([]);
+        return;
+      }
+      await mkdir(dir);
+      if (suffix === '.steer') {
+        await expect(send()).rejects.toThrow(`${target.address} is blocked`);
+        expect(await readdir(dir)).toEqual([]);
+        labels[steeringInboxLabelKey] = '1';
+      }
+      expect((await send()).details).toEqual({ target: target.address, queued: true, sent: false });
+      const files = await readdir(dir);
+      expect(files).toHaveLength(1);
+      expect(files[0]).toEndWith(suffix);
+      expect(await readFile(join(dir, files[0]!), 'utf8')).toBe(
+        `HC agent message from ${sender.address}:\n\nPlease review`,
+      );
+    } finally {
+      await rm(inbox, { recursive: true, force: true });
+    }
+  },
+);
 
 test('hc_send tells the parent when a sibling cannot take a message', async () => {
   const sends: string[][] = [];

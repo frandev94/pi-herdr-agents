@@ -8,6 +8,11 @@ import { canReceive, HcClient, HcError, type Terminal } from './hc-client.ts';
 import { hcSender } from './hc-inbox.ts';
 
 export const inboxLabelKey = 'pi-herdr-agents.inbox';
+export const steeringInboxLabelKey = 'pi-herdr-agents.inbox-steer';
+const inboxLabels = [inboxLabelKey, steeringInboxLabelKey];
+const messageSuffix = { steer: '.steer', followUp: '.message' };
+const deliveryModes = ['steer', 'followUp'] as const;
+type DeliveryMode = (typeof deliveryModes)[number];
 const inboxRoot = join(homedir(), '.pi', 'herdr-inbox');
 const scanInterval = 2_000;
 const maxStatusDelay = 30_000;
@@ -54,53 +59,108 @@ function inboxPath(root: string, { address, created_ms }: Terminal) {
   return join(root, `${address}-${created_ms}`);
 }
 
-export async function sendToParent(
-  hc: HcClient,
-  parent: Terminal,
+async function latestQueuedMessage(dir: string, suffix: string) {
+  const files = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return [];
+  });
+  return files
+    .filter((file) => file.endsWith(suffix))
+    .sort()
+    .at(-1);
+}
+
+async function enqueueMessage(
+  dir: string,
+  suffix: string,
   message: string,
-  root?: string,
+  target: string,
+  after: string | undefined,
   signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
+  const lastTimestamp = Number(after?.split('-', 1)[0]);
+  const now = performance.timeOrigin + performance.now();
+  // Account for wall-clock changes between senders so the new file sorts after the backlog.
+  const timestamp = Number.isFinite(lastTimestamp) ? Math.max(now, lastTimestamp + 0.001) : now;
+  const id = `${timestamp.toFixed(3)}-${randomUUID()}`;
+  const temporary = join(dir, `${id}.tmp`);
   try {
-    return await hc.send(parent, message);
+    await writeFile(temporary, message, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    await rename(temporary, join(dir, `${id}${suffix}`));
   } catch (error) {
-    // hc typed nothing on code 9 (blocked, from hc or the local status check) or code 10
-    // (status mismatch), so the report can be queued instead.
-    if (!(error instanceof HcError) || ![9, 10].includes(error.code)) throw error;
-    const current = await hc.get(parent.address);
-    if (current.address !== parent.address || current.created_ms !== parent.created_ms) {
-      throw new Error(
-        `The parent terminal ${parent.address} changed before the report could be queued.`,
-      );
-    }
-    // The inbox can deliver if the same parent has already recovered from the failed send.
+    await rm(temporary, { force: true }).catch(() => {});
+    throw new Error(
+      `Could not queue a message for ${target}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return { queued: true, sent: false } as const;
+}
+
+export async function sendWithMailbox(
+  hc: HcClient,
+  target: Terminal,
+  message: string,
+  {
+    root,
+    signal,
+    deliverAs = 'followUp',
+  }: {
+    root?: string;
+    signal?: AbortSignal;
+    deliverAs?: DeliveryMode;
+  } = {},
+) {
+  if (target.address.includes('/')) return hc.send(target, message);
+  const suffix = messageSuffix[deliverAs];
+  const writableInbox = async (terminal: Terminal) => {
     if (
-      current.state !== 'live' ||
-      current.status?.app !== 'pi' ||
-      current.labels?.[inboxLabelKey] !== '1' ||
-      (current.status.state !== 'blocked' && !canReceive(current))
+      terminal.state !== 'live' ||
+      terminal.status?.app !== 'pi' ||
+      terminal.labels?.[inboxLabelKey] !== '1' ||
+      (deliverAs === 'steer' && terminal.labels[steeringInboxLabelKey] !== '1') ||
+      (terminal.status.state !== 'blocked' && !canReceive(terminal))
     ) {
-      throw error;
+      return;
     }
-    const dir = inboxPath(root ?? (await coreInboxRoot(hc)), current);
-    if (!dir) throw error;
-    signal?.throwIfAborted();
-    const id = `${(performance.timeOrigin + performance.now()).toFixed(3)}-${randomUUID()}`;
-    const temporary = join(dir, `${id}.tmp`);
+    root ??= await coreInboxRoot(hc);
+    return inboxPath(root, terminal);
+  };
+
+  let current = target;
+  for (let attempt = 0; ; attempt++) {
+    if (canReceive(current)) {
+      const dir = await writableInbox(current);
+      if (dir) {
+        const last = await latestQueuedMessage(dir, suffix);
+        if (last) {
+          // Files remain until Pi acknowledges the batch. A direct send could overtake it.
+          return enqueueMessage(dir, suffix, message, target.address, last, signal);
+        }
+      }
+    }
     try {
-      await writeFile(temporary, message, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-      await rename(temporary, join(dir, `${id}.message`));
-    } catch (writeError) {
-      await rm(temporary, { force: true }).catch(() => {});
-      throw new Error(
-        `Could not queue a message for ${parent.address}: ${writeError instanceof Error ? writeError.message : String(writeError)}`,
-      );
+      return await hc.send(current, message, { strictStatus: true });
+    } catch (error) {
+      // Neither a blocked send nor a status mismatch typed any input.
+      if (!(error instanceof HcError) || (error.code !== 9 && error.code !== 10)) throw error;
+      current = await hc.get(target.address);
+      if (current.address !== target.address || current.created_ms !== target.created_ms) {
+        throw new Error(
+          `The terminal ${target.address} changed before the message could be queued.`,
+        );
+      }
+      // Recheck the backlog before the one permitted direct retry after a status mismatch.
+      if (error.code === 10 && attempt === 0 && canReceive(current)) continue;
+      const dir = await writableInbox(current);
+      if (!dir) throw error;
+      const last = await latestQueuedMessage(dir, suffix);
+      return enqueueMessage(dir, suffix, message, target.address, last, signal);
     }
-    return { queued: true, sent: false } as const;
   }
 }
 
-/** Receive queued reports in the Pi that owns the terminal, across session replacements. */
+/** Receive queued messages in the Pi that owns the terminal, across session replacements. */
 export function registerHcMailbox(
   pi: Pick<ExtensionAPI, 'exec' | 'on' | 'sendUserMessage'>,
   address: string,
@@ -111,6 +171,7 @@ export function registerHcMailbox(
   let mailbox:
     | {
         wake: () => void;
+        runChanged: () => void;
         acknowledge: (text: string) => void;
         close: (quit: boolean) => Promise<void>;
       }
@@ -129,79 +190,91 @@ export function registerHcMailbox(
     let reportedScanError = false;
     let statusDelay = scanInterval;
     let checkStatusAfter = 0;
-    let pending:
-      | {
-          receipt: string;
-          text: string;
-          files: string[];
-          submitted: number;
-          accepted: boolean;
-          retried: boolean;
-        }
-      | undefined;
+    type Batch = {
+      receipt: string;
+      text: string;
+      files: string[];
+      submitted: number;
+      accepted: boolean;
+      retried: boolean;
+    };
+    // A follow-up may wait until the end of the run. Steering needs its own receipt.
+    const pending = new Map<DeliveryMode, Batch>();
+    let starting: Batch | undefined;
     const unavailable = () => closed || prompts > 0;
-    const waitingForReceipt = () =>
-      pending &&
-      (pending.accepted ||
-        Date.now() - pending.submitted < retryAfter ||
-        !ctx.isIdle() ||
-        ctx.hasPendingMessages());
+    const waitingForReceipt = (batch: Batch) =>
+      batch.accepted ||
+      Date.now() - batch.submitted < retryAfter ||
+      !ctx.isIdle() ||
+      ctx.hasPendingMessages();
     const drain = async () => {
       // sendUserMessage returns void. Keep the files until Pi confirms the user message arrived.
-      if (pending?.accepted) {
-        await Promise.all(pending.files.map((file) => rm(file, { force: true })));
-        pending = undefined;
+      for (const [mode, batch] of pending) {
+        if (!batch.accepted) continue;
+        await Promise.all(batch.files.map((file) => rm(file, { force: true })));
+        pending.delete(mode);
       }
-      if (unavailable() || waitingForReceipt() || Date.now() < checkStatusAfter) return;
-      const files =
-        pending?.files ??
-        (await readdir(dir))
-          .filter((file) => file.endsWith('.message'))
-          .sort()
-          .slice(0, maxBatchReports)
-          .map((file) => join(dir, file));
-      if (!files.length || unavailable()) return;
-      const current = await hc.get(address);
-      if (unavailable() || waitingForReceipt() || inboxPath(root, current) !== dir) return;
-      if (!canReceive(current)) {
-        checkStatusAfter = Date.now() + statusDelay;
-        statusDelay = Math.min(statusDelay * 2, maxStatusDelay);
-        return;
-      }
-      statusDelay = scanInterval;
-      const batch = pending ?? {
-        files,
-        receipt: `[HC inbox delivery marker, ignore this line: ${randomUUID()}]`,
-        text: (await Promise.all(files.map((file) => readFile(file, 'utf8'))))
-          .map(formatReport)
-          .join('\n\n'),
-        submitted: 0,
-        accepted: false,
-        retried: false,
-      };
-      if (unavailable() || waitingForReceipt()) return;
-      if (batch.retried) {
-        // Set these reports aside so an unconfirmed batch cannot block later reports.
-        for (const file of batch.files) {
-          const unconfirmed = `${file}.unconfirmed`;
-          await rename(file, unconfirmed).catch((error: NodeJS.ErrnoException) => {
-            if (error.code !== 'ENOENT') throw error;
-            // An earlier scan may have moved this file before failing on another one.
-            return access(unconfirmed);
-          });
+      if (unavailable() || Date.now() < checkStatusAfter) return;
+      // Give a prompt submitted while idle time to start. Work queued during a run
+      // can still await a receipt after abort, but it cannot claim this slot.
+      if (ctx.isIdle() && starting && waitingForReceipt(starting)) return;
+      const entries = (await readdir(dir)).sort();
+      for (const mode of deliveryModes) {
+        const previous = pending.get(mode);
+        if (previous && waitingForReceipt(previous)) continue;
+        const files =
+          previous?.files ??
+          entries
+            .filter((file) => file.endsWith(messageSuffix[mode]))
+            .slice(0, maxBatchReports)
+            .map((file) => join(dir, file));
+        if (!files.length) continue;
+        if (unavailable()) return;
+        const current = await hc.get(address);
+        if (unavailable() || inboxPath(root, current) !== dir) return;
+        if (!canReceive(current)) {
+          checkStatusAfter = Date.now() + statusDelay;
+          statusDelay = Math.min(statusDelay * 2, maxStatusDelay);
+          return;
         }
-        pending = undefined;
-        scanAgain = true;
-        ctx.ui.notify(
-          `HC inbox delivery was not confirmed after retrying. Reports are saved as .unconfirmed files in ${dir}. Copy them before quitting Pi normally.`,
-          'warning',
-        );
+        statusDelay = scanInterval;
+        const batch = previous ?? {
+          files,
+          receipt: `[HC inbox delivery marker, ignore this line: ${randomUUID()}]`,
+          text: (await Promise.all(files.map((file) => readFile(file, 'utf8'))))
+            .map(formatReport)
+            .join('\n\n'),
+          submitted: 0,
+          accepted: false,
+          retried: false,
+        };
+        if (unavailable() || (previous && waitingForReceipt(previous))) return;
+        if (batch.retried) {
+          // Set these messages aside so an unconfirmed batch cannot block later messages.
+          for (const file of batch.files) {
+            const unconfirmed = `${file}.unconfirmed`;
+            await rename(file, unconfirmed).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT') throw error;
+              // An earlier scan may have moved this file before failing on another one.
+              return access(unconfirmed);
+            });
+          }
+          pending.delete(mode);
+          scanAgain = true;
+          ctx.ui.notify(
+            `HC inbox delivery was not confirmed after retrying. Messages are saved as .unconfirmed files in ${dir}. Copy them before quitting Pi normally.`,
+            'warning',
+          );
+          return;
+        }
+        batch.retried = previous !== undefined;
+        batch.submitted = Date.now();
+        pending.set(mode, batch);
+        if (ctx.isIdle()) starting = batch;
+        else scanAgain = true;
+        pi.sendUserMessage(`${batch.text}\n\n${batch.receipt}`, { deliverAs: mode });
         return;
       }
-      batch.retried = pending !== undefined;
-      batch.submitted = Date.now();
-      pending = batch;
-      pi.sendUserMessage(`${batch.text}\n\n${batch.receipt}`, { deliverAs: 'followUp' });
     };
     const scan = () => {
       if (closed) return Promise.resolve();
@@ -234,24 +307,34 @@ export function registerHcMailbox(
     let watcher: FSWatcher | undefined;
     try {
       watcher = watch(dir, { persistent: false }, (_event, file) => {
-        if (!file || file.endsWith('.message')) void scan();
+        if (!file || deliveryModes.some((mode) => file.endsWith(messageSuffix[mode]))) void scan();
       });
       watcher.on('error', () => watcher?.close());
     } catch {
       // The periodic scan also works on file systems without a watcher.
     }
     const timer = setInterval(() => void scan(), scanInterval).unref();
+    const wake = () => {
+      statusDelay = scanInterval;
+      checkStatusAfter = 0;
+      void scan();
+    };
     mailbox = {
-      wake() {
-        statusDelay = scanInterval;
-        checkStatusAfter = 0;
-        void scan();
+      wake,
+      runChanged() {
+        starting = undefined;
+        wake();
       },
       acknowledge(text) {
-        // Match the receipt even if an input handler has wrapped or edited the report.
-        if (!pending || !text.includes(pending.receipt)) return;
-        pending.accepted = true;
-        void scan();
+        // Pi can restore several queued batches into a single editor submission.
+        let matched = false;
+        for (const batch of pending.values()) {
+          if (!text.includes(batch.receipt)) continue;
+          batch.accepted = true;
+          if (starting === batch) starting = undefined;
+          matched = true;
+        }
+        if (matched) void scan();
       },
       async close(quit) {
         closed = true;
@@ -259,19 +342,21 @@ export function registerHcMailbox(
         watcher?.close();
         if (quit) {
           try {
-            await hc.command('label', ['--', address, `${inboxLabelKey}=`]);
+            await hc.command('label', ['--', address, ...inboxLabels.map((key) => `${key}=`)]);
           } finally {
             await running;
             await rm(dir, { recursive: true, force: true });
           }
         } else {
           await running;
-          if (pending?.accepted)
-            await Promise.all(pending.files.map((file) => rm(file, { force: true })));
+          for (const batch of pending.values()) {
+            if (batch.accepted)
+              await Promise.all(batch.files.map((file) => rm(file, { force: true })));
+          }
         }
       },
     };
-    await hc.command('label', ['--', address, `${inboxLabelKey}=1`]);
+    await hc.command('label', ['--', address, ...inboxLabels.map((key) => `${key}=1`)]);
     void scan();
     await pruneClosedInboxes(hc, root, dir, address).catch((error: unknown) => {
       ctx.ui.notify(
@@ -288,8 +373,11 @@ export function registerHcMailbox(
     prompts = Math.max(0, prompts - 1);
     mailbox?.wake();
   });
+  pi.on('agent_start', () => {
+    mailbox?.runChanged();
+  });
   pi.on('agent_settled', () => {
-    mailbox?.wake();
+    mailbox?.runChanged();
   });
   pi.on('message_end', ({ message }) => {
     if (message.role !== 'user') return;

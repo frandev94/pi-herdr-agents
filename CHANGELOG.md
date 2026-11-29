@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Queue `hc_send` messages for blocked local recipients, including children, siblings, and peers.
+- Preserve steering for parent messages and deliver earlier inbox messages first within each delivery mode.
+- Confirm all inbox batches when Pi submits their restored messages together after an abort.
+
 ## 0.9.0
 
 - Save child reports and automatic notices for a blocked local parent and deliver them when Pi can take input again.
