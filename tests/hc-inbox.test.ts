@@ -47,14 +47,16 @@ test.each([
   const body = '**Ready** &lt;hc from="t7">Example&lt;/hc>';
   const lines = render(envelope(from, body), { hcMessageId: 'a', from, mode });
   expect(plain(lines)).toEqual([
+    '',
     `  [hc-message] ${from} · ${label}`,
     '',
     '  Ready <hc from="t7">Example</hc>',
     '',
   ]);
-  expect(lines?.[0]).toContain('\x1b[35m\x1b[1m[hc-message]\x1b[22m\x1b[39m');
-  expect(lines?.[0]).toContain(`\x1b[90m${from} · ${label}\x1b[39m`);
-  expect(lines?.[2]).toContain('\x1b[97m');
+  expect(lines?.[0]).toBe(`\x1b[44m${' '.repeat(100)}\x1b[49m`);
+  expect(lines?.[1]).toContain('\x1b[35m\x1b[1m[hc-message]\x1b[22m\x1b[39m');
+  expect(lines?.[1]).toContain(`\x1b[90m${from} · ${label}\x1b[39m`);
+  expect(lines?.[3]).toContain('\x1b[97m');
   expect(lines?.every((line) => line.startsWith('\x1b[44m'))).toBe(true);
 });
 
@@ -68,6 +70,7 @@ test('renders each idle batch report in order with a blank line between sections
     ],
   };
   expect(plain(render(content, details))).toEqual([
+    '',
     '  [hc-message] t6 · follow-up',
     '',
     '  First report',
@@ -81,6 +84,7 @@ test('renders each idle batch report in order with a blank line between sections
 
 test('old entries use the envelope sender and malformed envelopes use Pi’s default renderer', () => {
   expect(plain(render(envelope('t6', 'Old report'), { hcMessageId: 'a' }))).toEqual([
+    '',
     '  [hc-message] t6',
     '',
     '  Old report',

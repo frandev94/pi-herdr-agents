@@ -60,9 +60,8 @@ export const renderHcMessage: MessageRenderer = ({ content, details }, { outputP
     const mode = entry?.from === from ? entry.mode : undefined;
     // Older session entries record the sender in the envelope and omit the delivery mode.
     const suffix = mode === 'steer' ? ' · steer' : mode === 'followUp' ? ' · follow-up' : '';
-    component.addChild(
-      new Text(`${label} ${theme.fg('dim', `${from}${suffix}`)}`, outputPad, 0, background),
-    );
+    const heading = `${label} ${theme.fg('dim', `${from}${suffix}`)}`;
+    component.addChild(new Text(index === 0 ? `\n${heading}` : heading, outputPad, 0, background));
     component.addChild(
       new Markdown(
         body,
