@@ -2,9 +2,11 @@ import { expect, spyOn, test } from 'bun:test';
 import {
   type CustomMessageEntryDraft,
   type ExtensionAPI,
+  type ExtensionUIContext,
   type SessionBoundaryDraft,
   SessionManager,
 } from '@earendil-works/pi-coding-agent';
+import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -20,6 +22,9 @@ import {
 
 const coreId = 'a'.repeat(32);
 const sender = 't1';
+const widgetColors = { dim: 90, accent: 36, warning: 33 };
+type SetWidgetArgs = Parameters<ExtensionUIContext['setWidget']>;
+type WidgetFactory = NonNullable<SetWidgetArgs[1]>;
 
 function load(root: string) {
   const dir = join(root, coreId, 't5-123');
@@ -42,7 +47,18 @@ function load(root: string) {
   let pendingInput = false;
   let statusGate: Promise<void> | undefined;
   const abort = new AbortController();
-  let status: string | undefined;
+  const widgetCalls: SetWidgetArgs[] = [];
+  let widget: ReturnType<WidgetFactory> | undefined;
+  let renderRequests = 0;
+  const tui = {
+    requestRender: () => {
+      renderRequests++;
+    },
+  } as Parameters<WidgetFactory>[0];
+  const theme = {
+    fg: (color: keyof typeof widgetColors, text: string) =>
+      `\x1b[${widgetColors[color]}m${text}\x1b[39m`,
+  } as Parameters<WidgetFactory>[1];
   const sessionManager = SessionManager.inMemory();
   const context = {
     hasUI: true,
@@ -51,9 +67,12 @@ function load(root: string) {
     signal: abort.signal,
     sessionManager,
     ui: {
-      setStatus: (key: string, value: string | undefined) => {
-        expect(key).toBe('hc-inbox');
-        status = value;
+      setStatus: () => {
+        throw new Error('The mailbox indicator must use a widget.');
+      },
+      setWidget: (...args: SetWidgetArgs) => {
+        widgetCalls.push(args);
+        widget = args[1]?.(tui, theme);
       },
       notify: (message: string) => {
         throw new Error(message);
@@ -126,7 +145,13 @@ function load(root: string) {
     setState: (state: string) => {
       terminal.status.state = state;
     },
-    status: () => status,
+    widgetCalls,
+    renderRequests: () => renderRequests,
+    renderWidget: (width = 80) => widget?.render(width) ?? [],
+    widgetText: () => {
+      const line = widget?.render(80)[0];
+      return line === undefined ? undefined : stripTerminalSequences(line);
+    },
     statusReads: () => statusReads,
     setStatusTimeout: (value: boolean) => {
       statusTimesOut = value;
@@ -177,6 +202,46 @@ function draft(id: string, from: string, body: string): CustomMessageEntryDraft 
     details: { hcMessageId: id },
   };
 }
+
+test('the inbox widget mounts once, updates in place, and clears when empty', async () => {
+  await withMailbox(
+    async ({ emit, queue, commit, widgetCalls, widgetText, renderWidget, renderRequests }) => {
+      expect(widgetCalls).toEqual([]);
+      const first = await queue('First report');
+      await emit('turn_start');
+      expect(widgetCalls).toEqual([
+        ['hc-inbox', expect.any(Function), { placement: 'aboveEditor' }],
+      ]);
+      expect(renderWidget()).toEqual([
+        '\x1b[90mHerdr Inbox\x1b[39m \x1b[36m(1)\x1b[39m | \x1b[90mpending\x1b[39m',
+      ]);
+      const compact = renderWidget(12);
+      expect(compact).toHaveLength(1);
+      expect(visibleWidth(compact[0]!)).toBe(12);
+
+      const second = await queue('Second report');
+      await emit('turn_start');
+      expect(widgetText()).toBe('Herdr Inbox (2) | pending');
+      expect(renderRequests()).toBe(1);
+      await emit('ui_prompt_start');
+      expect(widgetText()).toBe('Herdr Inbox (2) | blocked');
+      expect(renderWidget()[0]).toEndWith('\x1b[33mblocked\x1b[39m');
+      await emit('ui_prompt_end');
+      expect(widgetText()).toBe('Herdr Inbox (2) | pending');
+      expect(renderRequests()).toBe(3);
+      expect(widgetCalls).toHaveLength(1);
+
+      commit(draft(first.id, 't6', 'First report'));
+      commit(draft(second.id, 't6', 'Second report'));
+      await emit('turn_start');
+      expect(renderWidget()).toEqual([]);
+      expect(widgetCalls).toHaveLength(2);
+      expect(widgetCalls[1]).toEqual(['hc-inbox', undefined]);
+      await emit('session_shutdown', { reason: 'quit' });
+      expect(widgetCalls).toHaveLength(2);
+    },
+  );
+});
 
 test('queued user input takes priority over steering until the next eligible boundary', async () => {
   await withMailbox(async ({ boundary, dir, queue, setPendingInput, commit, emit }) => {
@@ -232,7 +297,7 @@ test.each(['extension prompt', 'native dialog'])(
     const clock = spyOn(Date, 'now').mockReturnValue(time);
     try {
       await withMailbox(
-        async ({ boundary, queue, setState, emit, commit, dir, status, statusReads }) => {
+        async ({ boundary, queue, setState, emit, commit, dir, widgetText, statusReads }) => {
           if (block === 'extension prompt') await emit('ui_prompt_start');
           else setState('blocked');
           const followUp = await queue('Sibling report');
@@ -242,11 +307,12 @@ test.each(['extension prompt', 'native dialog'])(
           expect(await boundary('agent_before_settle')).toBeUndefined();
           expect(statusReads() - before).toBe(block === 'extension prompt' ? 0 : 1);
           expect(await readdir(dir)).toHaveLength(2);
-          expect(status()).toBe('HC: 2 pending');
+          expect(widgetText()).toBe('Herdr Inbox (2) | blocked');
 
           setState('working');
           if (block === 'extension prompt') await emit('ui_prompt_end');
           else clock.mockReturnValue(time + 2_000);
+          expect(widgetText()).toBe('Herdr Inbox (2) | pending');
           const steerEntry = draft(steer.id, sender, 'Parent correction');
           expect(await boundary()).toEqual({ entries: [steerEntry], continue: true });
           commit(steerEntry);
@@ -257,7 +323,7 @@ test.each(['extension prompt', 'native dialog'])(
           });
           commit(followUpEntry);
           await emit('turn_start');
-          expect(status()).toBeUndefined();
+          expect(widgetText()).toBeUndefined();
         },
       );
     } finally {
@@ -273,14 +339,23 @@ test.each(['turn_end', 'agent_before_settle'])(
     const clock = spyOn(Date, 'now').mockReturnValue(time);
     try {
       await withMailbox(
-        async ({ boundary, dir, emit, queue, setIdle, setStatusTimeout, statusReads, status }) => {
+        async ({
+          boundary,
+          dir,
+          emit,
+          queue,
+          setIdle,
+          setStatusTimeout,
+          statusReads,
+          widgetText,
+        }) => {
           const { id } = await queue('Parent correction', sender);
           setStatusTimeout(true);
           const beforeTimeout = statusReads();
           expect(await boundary(event)).toBeUndefined();
           expect(statusReads()).toBe(beforeTimeout + 1);
           expect(await readdir(dir)).toEqual([expect.stringContaining(id)]);
-          expect(status()).toBe('HC: 1 pending');
+          expect(widgetText()).toBe('Herdr Inbox (1) | blocked');
 
           setStatusTimeout(false);
           setIdle(true);
@@ -304,28 +379,43 @@ test.each(['turn_end', 'agent_before_settle'])(
 
 test('Esc pauses idle delivery until the next user message, then delivers both modes once', async () => {
   await withMailbox(
-    async ({ boundary, queue, dir, emit, commit, submissions, handlers, setIdle, status }) => {
+    async ({
+      boundary,
+      queue,
+      dir,
+      emit,
+      commit,
+      submissions,
+      handlers,
+      setIdle,
+      widgetText,
+      renderWidget,
+      widgetCalls,
+    }) => {
       const steer = await queue('Correction </hc>', sender);
       const steerEntry = draft(steer.id, sender, 'Correction &lt;/hc>');
       expect(await boundary('turn_end', { outcome: 'aborted' })).toBeUndefined();
       setIdle(true);
       await emit('agent_settled', { aborted: true });
       expect(await readdir(dir)).toHaveLength(1);
-      expect(status()).toBe('HC: 1 pending (paused)');
+      expect(widgetText()).toBe('Herdr Inbox (1) | paused');
+      expect(renderWidget()[0]).toEndWith('\x1b[33mpaused\x1b[39m');
       expect(submissions).toEqual([]);
       expect(handlers.has('input')).toBe(false);
 
       const followUp = await queue('Report after Esc');
       await emit('ui_prompt_start');
+      await emit('turn_start');
+      expect(widgetText()).toBe('Herdr Inbox (2) | paused');
       await emit('ui_prompt_end');
-      await until(() => status() === 'HC: 2 pending (paused)');
       expect(await readdir(dir)).toHaveLength(2);
       expect(submissions).toEqual([]);
 
       setIdle(false);
       await emit('message_end', { message: { role: 'user' } });
       await emit('turn_start');
-      expect(status()).toBe('HC: 2 pending');
+      expect(widgetText()).toBe('Herdr Inbox (2) | pending');
+      expect(widgetCalls).toHaveLength(1);
       expect(await boundary()).toEqual({ entries: [steerEntry], continue: true });
       commit(steerEntry);
       expect(await boundary()).toBeUndefined();
@@ -339,7 +429,7 @@ test('Esc pauses idle delivery until the next user message, then delivers both m
       commit(followUpEntry);
       await until(async () => (await readdir(dir)).length === 0);
       expect(await boundary('agent_before_settle')).toBeUndefined();
-      expect(status()).toBeUndefined();
+      expect(widgetText()).toBeUndefined();
       expect(submissions).toEqual([]);
     },
   );
@@ -483,16 +573,18 @@ test('an idle handoff dropped by Esc is eligible again after the next user messa
 });
 
 test('a replacement session can idle-start with mail left paused by Esc', async () => {
-  await withMailbox(async ({ queue, setIdle, emit, status, submissions }) => {
+  await withMailbox(async ({ queue, setIdle, emit, widgetText, widgetCalls, submissions }) => {
     const { id } = await queue('Paused report');
     setIdle(true);
     await emit('agent_settled', { aborted: true });
-    expect(status()).toBe('HC: 1 pending (paused)');
+    expect(widgetText()).toBe('Herdr Inbox (1) | paused');
     expect(submissions).toEqual([]);
     await emit('session_shutdown', { reason: 'reload' });
+    expect(widgetText()).toBeUndefined();
+    expect(widgetCalls.at(-1)).toEqual(['hc-inbox', undefined]);
     await emit('session_start', { reason: 'reload' });
     await until(() => submissions.length === 1);
-    expect(status()).toBe('HC: 1 pending');
+    expect(widgetText()).toBe('Herdr Inbox (1) | pending');
     expect(submissions[0]?.[0].details).toEqual({ hcMessageIds: [id] });
   });
 });

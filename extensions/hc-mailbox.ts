@@ -4,6 +4,7 @@ import type {
   ExtensionAPI,
   TurnEndEvent,
 } from '@earendil-works/pi-coding-agent';
+import { truncateToWidth } from '@earendil-works/pi-tui';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
@@ -250,6 +251,7 @@ export function registerHcMailbox(
   let mailbox:
     | {
         scan: (reason: Scan) => Promise<BoundaryResult | undefined>;
+        refreshWidget: () => void;
         wake: (resetBackoff?: boolean) => void;
         close: (quit: boolean) => Promise<void>;
       }
@@ -270,11 +272,51 @@ export function registerHcMailbox(
     let closed = false;
     let tail: Promise<BoundaryResult | undefined> = Promise.resolve(undefined);
     let wakeScheduled = false;
-    let inboxStatus: string | undefined;
     let reportedScanError = false;
     let statusDelay = scanInterval;
     let checkStatusAfter = 0;
+    let lastStatusBlocked = false;
     const inFlight = new Set<string>();
+
+    let pendingCount = 0;
+    let shownState: 'paused' | 'blocked' | 'pending' | undefined;
+    let requestWidgetRender: (() => void) | undefined;
+    const widgetState = () => {
+      if (idlePaused) return 'paused';
+      if (prompts || (lastStatusBlocked && Date.now() < checkStatusAfter)) return 'blocked';
+      return 'pending';
+    };
+    const updateWidget = (count = pendingCount) => {
+      const state = widgetState();
+      if (count === pendingCount && state === shownState) return;
+      const wasShown = pendingCount > 0;
+      pendingCount = count;
+      shownState = state;
+      if (!count) {
+        if (wasShown) ctx.ui.setWidget('hc-inbox', undefined);
+        requestWidgetRender = undefined;
+      } else if (!wasShown) {
+        ctx.ui.setWidget(
+          'hc-inbox',
+          (tui, theme) => {
+            requestWidgetRender = () => tui.requestRender();
+            return {
+              render(width) {
+                const state = widgetState();
+                const title = theme.fg('dim', 'Herdr Inbox');
+                const count = theme.fg('accent', `(${pendingCount})`);
+                const status = theme.fg(state === 'pending' ? 'dim' : 'warning', state);
+                return [truncateToWidth(`${title} ${count} | ${status}`, width)];
+              },
+              invalidate() {},
+            };
+          },
+          { placement: 'aboveEditor' },
+        );
+      } else {
+        requestWidgetRender?.();
+      }
+    };
 
     const reconcile = async () => {
       const entries = (await readdir(dir, { withFileTypes: true }))
@@ -316,13 +358,7 @@ export function registerHcMailbox(
           if (closed) return;
           const pending = await reconcile();
           if (closed) return;
-          const status = pending.length
-            ? `HC: ${pending.length} pending${idlePaused ? ' (paused)' : ''}`
-            : undefined;
-          if (status !== inboxStatus) {
-            inboxStatus = status;
-            ctx.ui.setStatus('hc-inbox', status);
-          }
+          updateWidget(pending.length);
           if (reason === 'settled') inFlight.clear();
           if (!pending.length || reason === 'ack') return;
           const boundary = typeof reason === 'object' ? reason : undefined;
@@ -351,6 +387,8 @@ export function registerHcMailbox(
             if (!(error instanceof HcTimeoutError)) throw error;
             return undefined;
           });
+          if (closed) return;
+          lastStatusBlocked = !current || current.status?.state === 'blocked';
           if (
             !current ||
             current.address !== address ||
@@ -361,9 +399,11 @@ export function registerHcMailbox(
           ) {
             checkStatusAfter = Date.now() + statusDelay;
             statusDelay = Math.min(statusDelay * 2, maxStatusDelay);
+            updateWidget();
             return;
           }
           resetBackoff();
+          updateWidget();
           if (!eligible()) return;
           for (const mail of batch) inFlight.add(mail.id);
           if (boundary) {
@@ -410,8 +450,10 @@ export function registerHcMailbox(
       return tail;
     };
     const wake = (reset = false) => {
+      if (closed) return;
       if (reset) resetBackoff();
-      if (closed || wakeScheduled) return;
+      updateWidget();
+      if (wakeScheduled) return;
       wakeScheduled = true;
       void scan('idle').finally(() => {
         wakeScheduled = false;
@@ -447,12 +489,13 @@ export function registerHcMailbox(
     const timer = setInterval(wake, scanInterval).unref();
     mailbox = {
       scan,
+      refreshWidget: updateWidget,
       wake,
       async close(quit) {
         closed = true;
         clearInterval(timer);
         watcher?.close();
-        ctx.ui.setStatus('hc-inbox', undefined);
+        updateWidget(0);
         if (quit) {
           try {
             await hc.command('label', [
@@ -476,6 +519,7 @@ export function registerHcMailbox(
 
   pi.on('ui_prompt_start', () => {
     prompts++;
+    mailbox?.refreshWidget();
   });
   pi.on('ui_prompt_end', () => {
     prompts = Math.max(0, prompts - 1);
@@ -487,7 +531,10 @@ export function registerHcMailbox(
   pi.on('turn_end', (event) => mailbox?.scan(event));
   pi.on('agent_before_settle', (event) => mailbox?.scan(event));
   pi.on('agent_settled', async ({ aborted }) => {
-    if (aborted) idlePaused = true;
+    if (aborted) {
+      idlePaused = true;
+      mailbox?.refreshWidget();
+    }
     await mailbox?.scan('settled');
   });
   pi.on('message_end', ({ message }) => {

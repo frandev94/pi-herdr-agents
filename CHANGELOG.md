@@ -4,6 +4,7 @@
 
 - Queue every `hc_send` on the recipient's machine, including cross-machine peers. Use absolute mailbox paths validated against the recipient's terminal and Herdr Core ID, including on Windows. A successful send returns the target, queue confirmation, and message ID.
 - Give queued user input priority and pause mailbox delivery during dialogs. Deliver parent messages at turn boundaries and other messages before the run settles. Acknowledge each message after Pi commits its session entry. After Esc aborts a run, pause mailbox-triggered starts until Pi receives the next user message or starts a new session.
+- Show the mailbox count and delivery state in a Herdr Inbox widget above the editor.
 - Limit mailbox status checks to five seconds. A timeout leaves messages queued and backs off before the next check.
 - Breaking change. All `hc_send` recipients must upgrade to this version of pi-herdr-agents. Cross-machine sends require `hc file write --on`.
 
