@@ -56,10 +56,17 @@ export class HcError extends Error {
 
 export class HcTimeoutError extends Error {}
 
+/** Whether hc reports an agent this extension runs in: Pi or omp. */
+export function isAgentStatus(
+  status: Terminal['status'],
+): status is NonNullable<Terminal['status']> {
+  return status?.app === 'pi' || status?.app === 'omp';
+}
+
 function canReceive(terminal: Terminal) {
   return (
     terminal.state === 'live' &&
-    terminal.status?.app === 'pi' &&
+    isAgentStatus(terminal.status) &&
     ['idle', 'working', 'done'].includes(terminal.status.state)
   );
 }
@@ -169,10 +176,10 @@ export class HcClient {
 
   send(terminal: Terminal, message: string) {
     if (!canReceive(terminal)) {
-      const reason = `${terminal.address} is ${terminal.status?.state ?? terminal.state} and is not ready for Pi input. Check its terminal before retrying.`;
+      const reason = `${terminal.address} is ${terminal.status?.state ?? terminal.state} and is not ready for Pi or omp input. Check its terminal before retrying.`;
       if (
         terminal.state === 'live' &&
-        terminal.status?.app === 'pi' &&
+        isAgentStatus(terminal.status) &&
         terminal.status.state === 'blocked'
       ) {
         throw new HcError(9, reason);

@@ -40,6 +40,7 @@ function register(
   sessionDir = '',
   inboxRoot?: string,
   writeRemote?: RemoteMailboxWriter,
+  omp = false,
 ) {
   const tools = new Map<string, ToolDefinition>();
   registerHcTools(
@@ -54,6 +55,7 @@ function register(
     undefined,
     inboxRoot,
     writeRemote,
+    omp,
   );
   const invoke = (name: string, params: Record<string, unknown>) =>
     tools.get(name)!.execute('test', params, undefined, undefined, {
@@ -746,6 +748,25 @@ test.each(['sequential', 'concurrent'])(
   },
 );
 
+test('hc_subagent and hc_renew fail at once in omp', async () => {
+  const invoke = register(
+    async () => {
+      throw new Error('Unexpected CLI call');
+    },
+    workspace,
+    '',
+    undefined,
+    undefined,
+    true,
+  );
+  await expect(invoke('hc_subagent', { name: 'review', task: 'Review' })).rejects.toThrow(
+    'hc_subagent is not available in omp yet: it launches Pi children. Use hc_send to talk to existing omp terminals.',
+  );
+  await expect(invoke('hc_renew', { target: child.address, task: 'Next' })).rejects.toThrow(
+    'hc_renew is not available in omp yet: it renews Pi children. Use hc_send to talk to existing omp terminals.',
+  );
+});
+
 test('hc_renew types /new, waits for a new session, and sends the new task', async () => {
   let status = 'done';
   let session: string | undefined = 's1';
@@ -882,7 +903,7 @@ test.each([
                 return stdout({
                   ...remotePeer,
                   created_ms: 123,
-                  status: { app: 'pi', state: 'blocked' },
+                  status: { app: 'omp', state: 'blocked' },
                   labels,
                 });
               default:
@@ -1156,7 +1177,7 @@ test('hc_read falls back to the screen in auto mode and reports why', async () =
   });
   await expect(
     spoofed.invoke('hc_read', { target: 'm5/t3', source: 'transcript' }),
-  ).rejects.toThrow('not a Pi session file');
+  ).rejects.toThrow('not a Pi or omp session file');
   expect(spoofed.reads).toEqual([]);
 
   const other = readPeer({ lines: [JSON.stringify({ type: 'session', id: 's0' })] });

@@ -4,14 +4,13 @@ import type {
   ExtensionAPI,
   TurnEndEvent,
 } from '@earendil-works/pi-coding-agent';
-import { truncateToWidth } from '@earendil-works/pi-tui';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
-import { HcClient, HcTimeoutError, type Terminal } from './hc-client.ts';
+import { HcClient, HcTimeoutError, isAgentStatus, type Terminal } from './hc-client.ts';
 import {
   globalSenderPattern,
   hcSender,
@@ -99,8 +98,8 @@ export async function sendWithMailbox(
   if (address !== target || !localAddress || terminal.address !== target) {
     throw new Error(`Herdr returned a mismatched terminal for ${target}.`);
   }
-  if (terminal.state !== 'live' || terminal.status?.app !== 'pi') {
-    throw new Error(`${target} is not running Pi. Check its terminal before retrying.`);
+  if (terminal.state !== 'live' || !isAgentStatus(terminal.status)) {
+    throw new Error(`${target} is not running Pi or omp. Check its terminal before retrying.`);
   }
   const path = terminal.labels?.[inboxPathLabelKey];
   if (terminal.labels?.[inboxLabelKey] !== inboxVersion || !path) {
@@ -357,7 +356,10 @@ export function registerHcMailbox(
                 const title = theme.fg('dim', 'Herdr Inbox');
                 const count = theme.fg('accent', `(${pendingCount})`);
                 const status = theme.fg(state === 'pending' ? 'dim' : 'warning', state);
-                return [truncateToWidth(`${title} ${count} | ${status}`, width)];
+                const text = `Herdr Inbox (${pendingCount}) | ${state}`;
+                // The text is ASCII, so its length is its width.
+                if (text.length > width) return [theme.fg('dim', text.slice(0, width))];
+                return [`${title} ${count} | ${status}`];
               },
               invalidate() {},
             };
@@ -444,7 +446,7 @@ export function registerHcMailbox(
             current.address !== address ||
             current.created_ms !== terminal.created_ms ||
             current.state !== 'live' ||
-            current.status?.app !== 'pi' ||
+            !isAgentStatus(current.status) ||
             current.status.state === 'blocked'
           ) {
             checkStatusAfter = Date.now() + statusDelay;
@@ -586,6 +588,7 @@ export function registerHcMailbox(
   pi.on('turn_start', async () => {
     await mailbox?.scan('ack');
   });
+  // shortcut: omp 19.3 has no agent_before_settle, agent_settled or ui_prompt_* events and ignores turn_end results, so mail to a busy omp waits for its next idle scan and Esc does not pause delivery; add boundary delivery when omp exposes a settle hook.
   pi.on('turn_end', (event) => mailbox?.scan(event));
   pi.on('agent_before_settle', (event) => mailbox?.scan(event));
   pi.on('agent_settled', async ({ aborted }) => {

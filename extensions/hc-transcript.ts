@@ -66,7 +66,7 @@ function toMessage(entry: Entry): TranscriptMessage | undefined {
 }
 
 /**
- * The last user and assistant messages on the current branch of a Pi session. It reads the file
+ * The last user and assistant messages on the current branch of a Pi or omp session. It reads the file
  * the terminal reports, through hc so a peer on another machine works the same way, and walks
  * back from the newest entry so abandoned /tree branches are skipped.
  */
@@ -76,7 +76,7 @@ export async function readTranscript(hc: HcClient, terminal: Terminal, limit: nu
   if (!session || !file) throw new Error(`${terminal.address} does not report a session file.`);
   // The terminal sets its own labels, so only a .jsonl path that holds its session is read.
   if (!/^(\/|[A-Za-z]:[\\/]).*\.jsonl$/.test(file)) {
-    throw new Error(`${terminal.address} reports a path that is not a Pi session file.`);
+    throw new Error(`${terminal.address} reports a path that is not a Pi or omp session file.`);
   }
   const slash = terminal.address.lastIndexOf('/');
   const on = slash === -1 ? [] : ['--on', terminal.address.slice(0, slash)];
@@ -100,7 +100,10 @@ export async function readTranscript(hc: HcClient, terminal: Terminal, limit: nu
   };
 
   const head = await read(1, 1);
-  const header = parse(head.text);
+  let header = parse(head.text);
+  // omp files start with a title slot; the session header is on line 2.
+  const start = header?.type === 'title' ? 3 : 2;
+  if (start === 3) header = parse((await read(2, 1)).text);
   if (header?.type !== 'session' || header.id !== session) {
     throw new Error(`${terminal.address}'s session file does not hold its session.`);
   }
@@ -109,7 +112,7 @@ export async function readTranscript(hc: HcClient, terminal: Terminal, limit: nu
   let leaf: Entry | undefined;
   let end = head.lines;
   for (let size = firstWindow; ; size *= 4) {
-    const from = Math.max(2, head.lines - size + 1);
+    const from = Math.max(start, head.lines - size + 1);
     for (const entry of (await range(from, end)).map(parse)) {
       if (!entry?.id) continue;
       entries.set(entry.id, entry);
@@ -119,13 +122,16 @@ export async function readTranscript(hc: HcClient, terminal: Terminal, limit: nu
 
     const messages: TranscriptMessage[] = [];
     let missing = false;
-    for (let entry = leaf; entry && messages.length < limit;) {
+    // The file is peer-controlled, so a parent chain that loops must end.
+    const seen = new Set<string>();
+    for (let entry = leaf; entry && messages.length < limit && !seen.has(entry.id!);) {
+      seen.add(entry.id!);
       const message = toMessage(entry);
       if (message) messages.push(message);
       if (!entry.parentId) break;
       entry = entries.get(entry.parentId);
       missing = !entry;
     }
-    if (!missing || from === 2) return { session_file: file, messages: messages.reverse() };
+    if (!missing || from === start) return { session_file: file, messages: messages.reverse() };
   }
 }

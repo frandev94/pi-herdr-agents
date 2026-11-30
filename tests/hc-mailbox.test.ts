@@ -167,6 +167,9 @@ function load(root: string) {
     setState: (state: string) => {
       terminal.status.state = state;
     },
+    setApp: (app: string) => {
+      terminal.status.app = app;
+    },
     widgetCalls,
     renderRequests: () => renderRequests,
     renderWidget: (width = 80) => widget?.render(width) ?? [],
@@ -583,6 +586,25 @@ test('Esc pauses idle delivery until the next user message, then delivers mail o
       expect(await boundary('agent_before_settle')).toBeUndefined();
       expect(widgetText()).toBeUndefined();
       expect(submissions).toEqual([]);
+    },
+  );
+});
+
+test('an omp terminal accepts queued mail and delivers it when idle', async () => {
+  await withMailbox(
+    async ({ setApp, queue, setIdle, setState, emit, submissions, commit, dir }) => {
+      setApp('omp');
+      const { id } = await queue('Report for omp');
+      setIdle(true);
+      setState('idle');
+      await emit('message_end', { message: { role: 'user' } });
+      await until(() => submissions.length === 1);
+      expect(submissions[0]![0].details).toMatchObject({ hcMessageIds: [id] });
+      setIdle(false);
+      await emit('agent_start');
+      commit({ type: 'custom_message', ...submissions[0]![0] });
+      await emit('turn_start');
+      expect(await readdir(dir)).toEqual([]);
     },
   );
 });

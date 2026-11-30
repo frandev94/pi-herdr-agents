@@ -9,11 +9,13 @@ import {
   type AgentProfile,
 } from '@johnnywu/pi-agent-profiles';
 import { childPiArgs, type AgentScope } from './agent-profiles.ts';
+import { isOmpHost } from './host.ts';
 import { sendWithMailbox, type RemoteMailboxWriter } from './hc-mailbox.ts';
 import {
   agentLabel,
   HcClient,
   HcError,
+  isAgentStatus,
   sessionLabelKey,
   summarizeTerminal,
   type Terminal,
@@ -151,6 +153,7 @@ export function registerHcTools(
   getScope?: () => AgentScope | undefined,
   inboxRoot?: string,
   writeRemote?: RemoteMailboxWriter,
+  omp = isOmpHost(),
 ) {
   const client = (signal?: AbortSignal) => new HcClient(pi.exec.bind(pi), signal);
   let sharedLaunch = Promise.resolve();
@@ -258,7 +261,7 @@ export function registerHcTools(
     };
     // After /new, a wait could follow the previous session's turn, so an idle snapshot goes first.
     let ready =
-      known?.state === 'live' && known.status?.app === 'pi' && known.status.state === 'idle'
+      known?.state === 'live' && isAgentStatus(known.status) && known.status.state === 'idle'
         ? known
         : undefined;
     let terminal: ReturnType<typeof summarizeTerminal> | undefined;
@@ -301,7 +304,7 @@ export function registerHcTools(
           },
         };
       }
-      if (state !== 'idle' || current.status?.app !== 'pi') {
+      if (state !== 'idle' || !isAgentStatus(current.status)) {
         // hc wait may return at once while Pi has not reported a status yet.
         await pace(began);
         continue;
@@ -435,6 +438,11 @@ export function registerHcTools(
       _onUpdate,
       ctx,
     ) {
+      if (omp) {
+        throw new Error(
+          'hc_subagent is not available in omp yet: it launches Pi children. Use hc_send to talk to existing omp terminals.',
+        );
+      }
       const message = text(task);
       const labelArgs = Object.entries(labels).flatMap(([key, value]) => {
         if (key === reservedLabel || key.startsWith(`${reservedLabel}.`)) {
@@ -497,12 +505,19 @@ export function registerHcTools(
     promptGuidelines: [delegationGuideline],
     parameters: Type.Object({ target: childParam, task: taskParam }),
     async execute(_id, { target, task }, signal) {
+      if (omp) {
+        throw new Error(
+          'hc_renew is not available in omp yet: it renews Pi children. Use hc_send to talk to existing omp terminals.',
+        );
+      }
       const message = text(task);
       const hc = client(signal);
       const child = await directChild(hc, target);
       const current = await hc.get(child.address);
-      if (current.state !== 'live' || current.status?.app !== 'pi') {
-        throw new Error(`${child.address} is not running Pi. Start a new child with hc_subagent.`);
+      if (current.state !== 'live' || !isAgentStatus(current.status)) {
+        throw new Error(
+          `${child.address} is not running Pi or omp. Start a new child with hc_subagent.`,
+        );
       }
       if (!['idle', 'done'].includes(current.status.state)) {
         throw new Error(
