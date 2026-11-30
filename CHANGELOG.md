@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The extension loads in omp 19.3 and the `hc_ls`, `hc_agents`, `hc_read`, and `hc_send` tools and the inbox work there.
+- Every status check accepts `pi` and `omp`, and `hc_read` reads omp session files.
+- `hc_subagent` and `hc_renew` fail at once in omp.
+- Delivered HC messages show plain wrapped text instead of rendered Markdown, in Pi too.
+- Mail to a busy omp waits until it is idle.
+
 ## 0.12.0
 
 - Deliver all Herdr inbox messages in queue order at the next available turn boundary, or start a run when the recipient is idle. This includes child reports, peer messages, automatic notices, and mail queued before upgrading. Delivered messages show the sender without a delivery mode.

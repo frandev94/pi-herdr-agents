@@ -25,6 +25,18 @@ For example, ask the parent agent to delegate code review and testing to two sub
 
 By default, child agents exit when the program in their parent terminal exits. Parents, children, and siblings live on one machine. Peers can be on any machine that Herdr Core connects to.
 
+## omp
+
+Run `bun install` in a checkout, then start omp in an hc terminal. This Windows example starts an omp lead in the project directory:
+
+```sh
+hc run --bg --no-parent --name omp-lead --cwd <project> -- omp -e <checkout>\extensions\index.ts
+```
+
+Started from another hc terminal, `hc run --bg` creates a child of that terminal, and only root terminals list peers in `hc_agents`; `--no-parent` starts omp as a root that can see the other root omp and Pi terminals.
+
+In omp, `hc_ls`, `hc_agents`, `hc_read`, and `hc_send` work, and the inbox delivers messages. An omp recipient takes inbox mail when it is idle. `hc_subagent` and `hc_renew` fail with a message because they launch Pi children; use `hc_send` to talk to existing omp terminals. Status checks accept `pi` and `omp`.
+
 ## Peers
 
 Every Pi that runs this extension labels its terminal at each session start: `pi-herdr-agents.peer=1` marks it, and `pi-herdr-agents.session` and `pi-herdr-agents.session-file` name its Pi session. A *peer* is another root terminal, one without an hc parent, that carries the peer label. It can be on this machine or a connected one, such as `macbook/t7`. Only a root terminal has peers, so a child cannot reach its own ancestors this way.
@@ -194,8 +206,9 @@ bun test
 ## Project structure
 
 - `extensions/index.ts` is the sole Pi extension entry point.
+- `extensions/host.ts` detects the omp host.
 - `extensions/hc-tools.ts` registers the tools, and `extensions/hc-client.ts` runs hc commands and resolves terminal relationships.
-- `extensions/hc-transcript.ts` reads a Pi session file through hc for `hc_read`.
+- `extensions/hc-transcript.ts` reads a Pi or omp session file through hc for `hc_read`.
 - `extensions/hc-mailbox.ts` queues messages and delivers them at Pi's turn and run boundaries.
 - `extensions/hc-health.ts` sends a child's automatic error and dialog notices to its parent.
 - `tests/` covers Pi package loading and tool behavior.
