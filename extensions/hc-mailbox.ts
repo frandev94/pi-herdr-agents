@@ -18,7 +18,6 @@ import {
   isMachineName,
   messagePrefix,
   renderHcMessage,
-  type HcMessageMode,
 } from './hc-inbox.ts';
 
 export const inboxLabelKey = 'pi-herdr-agents.inbox';
@@ -37,16 +36,14 @@ const machineRefreshInterval = 60_000;
 const maxStatusDelay = 30_000;
 const staleTempAge = 10 * 60_000;
 
-interface Mail {
+interface PendingMail {
   id: string;
   from: string;
   fromMachine?: string;
-  mode: HcMessageMode;
   body: string;
-  sentAt: number;
 }
 
-type PendingMail = Omit<Mail, 'sentAt'>;
+type Mail = PendingMail & { sentAt: number };
 type Boundary = TurnEndEvent | AgentBeforeSettleEvent;
 type Scan = Boundary | 'idle' | 'ack' | { type: 'settled'; run: number };
 export type RemoteMailboxWriter = (
@@ -142,14 +139,15 @@ export async function sendWithMailbox(
   );
   const id = randomUUID();
   const sentAt = lastTimestampMicros / 1_000;
-  const json = JSON.stringify({
+  const mail: Mail = {
     id,
     from,
     fromMachine: machine && isMachineName(fromMachine) ? fromMachine : undefined,
-    mode: terminal.parent === from ? 'steer' : 'followUp',
     body: `${messagePrefix} ${from}:\n\n${message}`,
     sentAt,
-  } satisfies Mail);
+  };
+  // Older version-2 recipients require this field and use it for prompt delivery.
+  const json = JSON.stringify({ ...mail, mode: 'steer' });
   const name = `${sentAt.toFixed(3)}-${id}`;
   try {
     if (machine) {
@@ -220,7 +218,7 @@ async function readMail(
     // Files already queued by v0.10.0 still have stable IDs in their names.
     const from = hcSender(body);
     if (from && addressPattern.test(from)) {
-      return { id, from, mode: format === 'steer' ? 'steer' : 'followUp', body };
+      return { id, from, body };
     }
     return;
   }
@@ -234,11 +232,15 @@ async function readMail(
     mail?.id === id &&
     typeof mail.from === 'string' &&
     addressPattern.test(mail.from) &&
-    (mail.mode === 'steer' || mail.mode === 'followUp') &&
     typeof mail.body === 'string' &&
     Number.isFinite(mail.sentAt)
   ) {
-    return { ...mail, fromMachine: isMachineName(mail.fromMachine) ? mail.fromMachine : undefined };
+    return {
+      id,
+      from: mail.from,
+      fromMachine: isMachineName(mail.fromMachine) ? mail.fromMachine : undefined,
+      body: mail.body,
+    };
   }
 }
 
@@ -319,12 +321,12 @@ export function registerHcMailbox(
         // A name is optional. Keep cached names and fall back for unknown senders.
       }
     };
-    const senderDetails = ({ from, fromMachine, mode }: PendingMail) => {
+    const senderDetails = ({ from, fromMachine }: PendingMail) => {
       const remote = globalSenderPattern.exec(from);
-      if (!remote) return { from, mode };
+      if (!remote) return { from };
       const id = remote[1]!;
       const machineName = machineNames.get(id.toLowerCase()) ?? fromMachine ?? id.slice(0, 8);
-      return { from, mode, fromLabel: `${machineName}/${remote[2]}` };
+      return { from, fromLabel: `${machineName}/${remote[2]}` };
     };
 
     let pendingCount = 0;
@@ -405,16 +407,17 @@ export function registerHcMailbox(
       tail = tail
         .then(async (): Promise<BoundaryResult | undefined> => {
           if (closed) return;
-          const pending = await reconcile();
+          const batch = await reconcile();
           if (closed) return;
-          updateWidget(pending.length);
+          updateWidget(batch.length);
           const event = typeof reason === 'object' ? reason : undefined;
           if (event?.type === 'settled') {
             for (const [id, handoffRun] of inFlight) {
               if (handoffRun <= event.run) inFlight.delete(id);
             }
           }
-          if (!pending.length || reason === 'ack') return;
+          // Wait for an earlier handoff to commit before delivering newer messages.
+          if (!batch.length || reason === 'ack' || batch.some(({ id }) => inFlight.has(id))) return;
           const boundary = event?.type === 'settled' ? undefined : event;
           const eligible = () =>
             !closed &&
@@ -428,15 +431,6 @@ export function registerHcMailbox(
                 )
               : !idlePaused && ctx.isIdle() && !inFlight.size);
           if (!eligible() || Date.now() < checkStatusAfter) return;
-          const available = (mode: Mail['mode']) => {
-            const messages = pending.filter((mail) => mail.mode === mode);
-            // An earlier idle handoff may still be in Pi's internal queue.
-            return messages.some((mail) => inFlight.has(mail.id)) ? [] : messages;
-          };
-          const steers = available('steer');
-          const followUps = boundary?.type === 'turn_end' ? [] : available('followUp');
-          const batch = boundary ? [...steers, ...followUps] : steers.length ? steers : followUps;
-          if (!batch.length) return;
           await refreshMachineNames(batch);
           if (!eligible()) return;
           const current = await hc.get(address, statusTimeout).catch((error: unknown) => {
@@ -492,7 +486,7 @@ export function registerHcMailbox(
                 hcMessages: batch.map((mail) => ({ id: mail.id, ...senderDetails(mail) })),
               },
             },
-            { triggerTurn: true, deliverAs: batch[0]!.mode },
+            { triggerTurn: true },
           );
         })
         .then((result) => {

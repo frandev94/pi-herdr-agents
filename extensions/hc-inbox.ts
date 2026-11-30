@@ -2,7 +2,6 @@ import { getMarkdownTheme, type MessageRenderer } from '@earendil-works/pi-codin
 import { Container, Markdown, Text } from '@earendil-works/pi-tui';
 
 export const messagePrefix = 'HC agent message from';
-export type HcMessageMode = 'steer' | 'followUp';
 export const globalSenderPattern = /^([a-f0-9]{32})\/([a-z0-9_-]+)$/i;
 const machineNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 
@@ -44,7 +43,6 @@ function parseReports(content: string) {
 interface ReportMetadata {
   from?: string;
   fromLabel?: string;
-  mode?: HcMessageMode;
 }
 
 function displaySender(from: string, fromLabel: unknown) {
@@ -77,10 +75,7 @@ export const renderHcMessage: MessageRenderer = ({ content, details }, { outputP
     const metadata = sectionMetadata[index];
     const entry = metadata?.from === from ? metadata : undefined;
     const sender = displaySender(from, entry?.fromLabel);
-    // Older session entries record the sender in the envelope and omit the delivery mode.
-    const suffix =
-      entry?.mode === 'steer' ? ' (steer)' : entry?.mode === 'followUp' ? ' (follow-up)' : '';
-    const heading = `${label} ${theme.fg('dim', `from ${sender}${suffix}`)}`;
+    const heading = `${label} ${theme.fg('dim', `from ${sender}`)}`;
     component.addChild(new Text(index === 0 ? `\n${heading}` : heading, outputPad, 0, background));
     component.addChild(
       new Markdown(

@@ -30,7 +30,7 @@ const unrelated = { ...sibling, address: 't4', parent: 't8' };
 const child = { ...self, address: 't5', parent: self.address };
 const delegationTools = 'hc_subagent,hc_renew,hc_read,hc_stop,hc_rm';
 const delegationNext =
-  'Once the task is delivered, continue with independent work or end your turn so the child’s follow-up can start your next turn.';
+  'Continue with independent work or end your turn. The child’s report will arrive through your inbox.';
 const childSessionSlug = (cwd: string) =>
   `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
 
@@ -72,7 +72,7 @@ function stdout(data: unknown) {
   return { stdout: JSON.stringify(data), stderr: '', code: 0, killed: false, truncated: false };
 }
 
-test('delegation guidelines explain follow-up delivery and discourage polling', () => {
+test('delegation guidelines explain inbox delivery and discourage polling', () => {
   const { tools } = register(async () => {
     throw new Error('Unexpected CLI call');
   });
@@ -83,7 +83,7 @@ test('delegation guidelines explain follow-up delivery and discourage polling', 
     );
     expect(guidelines).toContain('Continue with independent work or end your turn.');
     expect(guidelines).toContain(
-      'a follow-up after your run ends and starts your next turn when you are idle.',
+      'at the next available turn boundary or starts a turn when you are idle.',
     );
   }
   for (const name of ['hc_agents', 'hc_read']) {
@@ -530,7 +530,6 @@ test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrel
   const inbox = join(temp, '.pi', 'herdr-inbox');
   const recipients = [parent, sibling, child];
   const states = ['blocked', 'done', 'working'];
-  const modes = ['followUp', 'followUp', 'steer'];
   const newChild = { ...child, address: 't6' };
   const terminals = [self, sibling, unrelated, child, newChild];
   try {
@@ -568,7 +567,7 @@ test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrel
       children: [{ address: 't5' }, { address: 't6' }],
       siblings: [{ address: 't3' }],
     });
-    for (const [index, { address }] of recipients.entries()) {
+    for (const { address } of recipients) {
       const dir = join(inbox, mailboxCoreId, `${address}-123`);
       await mkdir(dir, { recursive: true });
       const params =
@@ -576,7 +575,7 @@ test('hc_send enqueues for the parent, a sibling, and a child, and rejects unrel
       const { details } = await invoke('hc_send', params);
       const id = await readMail(dir, {
         from: 't2',
-        mode: modes[index],
+        mode: 'steer',
         body: 'HC agent message from t2:\n\nReport',
       });
       expect(details).toEqual({ target: address, queued: true, id });
@@ -932,7 +931,7 @@ test.each([
       id: expect.any(String),
       from: `${senderCoreId}/t2`,
       fromMachine: 'm4',
-      mode: 'followUp',
+      mode: 'steer',
       body: `HC agent message from ${senderCoreId}/t2:\n\nRemote report`,
       sentAt: expect.any(Number),
     });
@@ -1295,7 +1294,7 @@ test('hc_send queues a notice for the parent when a sibling cannot take a messag
     );
     await readMail(dir, {
       from: 't2',
-      mode: 'followUp',
+      mode: 'steer',
       body: expect.stringContaining(
         't2 (coder) could not deliver a message to its sibling t3 (reviewer): t3 must upgrade pi-herdr-agents',
       ),

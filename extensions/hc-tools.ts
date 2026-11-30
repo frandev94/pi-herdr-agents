@@ -45,9 +45,9 @@ const startWaitMs = 30_000;
 // The shortest gap between two hc wait calls, in case hc wait keeps returning at once.
 const startPaceMs = 1_000;
 const delegationGuideline =
-  'Do not wait for a child with sleep, hc wait, or repeated hc_agents or hc_read calls. Continue with independent work or end your turn. The child’s report arrives as a follow-up after your run ends and starts your next turn when you are idle.';
+  'Do not wait for a child with sleep, hc wait, or repeated hc_agents or hc_read calls. Continue with independent work or end your turn. The child’s report arrives through your inbox at the next available turn boundary or starts a turn when you are idle.';
 const delegationNext =
-  'Once the task is delivered, continue with independent work or end your turn so the child’s follow-up can start your next turn.';
+  'Continue with independent work or end your turn. The child’s report will arrive through your inbox.';
 const childProgressGuideline =
   'Check a child’s progress only when the user asks, a blocked or error notice arrives, or the child has been silent much longer than expected.';
 type Tab = 'hidden' | 'new' | 'shared' | 'self';
@@ -549,7 +549,7 @@ export function registerHcTools(
     name: 'hc_send',
     label: 'HC Send',
     description:
-      'Queue a message for your parent, a direct child, a sibling, or a peer. The recipient handles queued user input first. Parent messages can steer at the next turn boundary after tool calls, and other messages wait until the run would otherwise end. An eligible idle recipient can start a run from its mailbox.',
+      'Queue a message for your parent, a direct child, a sibling, or a peer. The recipient handles queued user input first and delivers inbox messages in order at the next available turn boundary after tool calls. An eligible idle recipient can start a run from its mailbox.',
     promptSnippet: 'Message your HC parent, a child, a sibling, or a peer',
     promptGuidelines: [
       'A successful hc_send means the message is stored in the recipient’s mailbox. The recipient delivers it when eligible. A queued message needs no retry.',

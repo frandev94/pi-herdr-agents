@@ -196,7 +196,6 @@ function load(root: string) {
           id,
           from,
           fromMachine,
-          mode: 'followUp',
           body: `HC agent message from ${from}:\n\nRemote report`,
           sentAt,
         }),
@@ -245,7 +244,7 @@ function draft(id: string, from: string, body: string): CustomMessageEntryDraft 
     customType: hcMessageType,
     content: `<hc from="${from}">\nHC agent message from ${from}:\n\n${body}\n</hc>`,
     display: true,
-    details: { hcMessageId: id, from, mode: from === sender ? 'steer' : 'followUp' },
+    details: { hcMessageId: id, from },
   };
 }
 
@@ -289,7 +288,6 @@ test.each<{
               details: {
                 hcMessageId: id,
                 from: remoteSender,
-                mode: 'followUp',
                 fromLabel: `${label}/t8`,
               },
             },
@@ -325,9 +323,7 @@ test('machine names are cached and refreshed on a miss after a minute', async ()
           const entry = draft(id, from, 'Remote report');
           const fromLabel = from === remoteSender ? 'local-alias/t8' : 'sender-host/t9';
           expect(await boundary('agent_before_settle')).toEqual({
-            entries: [
-              { ...entry, details: { hcMessageId: id, from, mode: 'followUp', fromLabel } },
-            ],
+            entries: [{ ...entry, details: { hcMessageId: id, from, fromLabel } }],
             continue: true,
           });
           commit(entry);
@@ -354,12 +350,10 @@ test('machine names are cached and refreshed on a miss after a minute', async ()
               display: true,
               details: {
                 hcMessageIds: [id],
-                hcMessages: [
-                  { id, from: otherSender, mode: 'followUp', fromLabel: 'new-alias/t9' },
-                ],
+                hcMessages: [{ id, from: otherSender, fromLabel: 'new-alias/t9' }],
               },
             },
-            { triggerTurn: true, deliverAs: 'followUp' },
+            { triggerTurn: true },
           ],
         ]);
       },
@@ -409,7 +403,7 @@ test('the inbox widget mounts once, updates in place, and clears when empty', as
   );
 });
 
-test('queued user input takes priority over steering until the next eligible boundary', async () => {
+test('queued user input takes priority over mail until the next eligible boundary', async () => {
   await withMailbox(async ({ boundary, dir, queue, setPendingInput, commit, emit }) => {
     const { id } = await queue('Parent correction', sender);
     setPendingInput(true);
@@ -421,14 +415,14 @@ test('queued user input takes priority over steering until the next eligible bou
     expect(await readdir(dir)).toHaveLength(1);
 
     const previous = { type: 'custom' as const, customType: 'another-extension' };
-    const steer = draft(id, sender, 'Parent correction');
+    const entry = draft(id, sender, 'Parent correction');
     expect(await boundary('turn_end', { entries: [previous] })).toEqual({
-      entries: [previous, steer],
+      entries: [previous, entry],
       continue: true,
     });
     expect(await boundary()).toBeUndefined();
     expect(await readdir(dir)).toHaveLength(1);
-    commit(steer);
+    commit(entry);
     await emit('turn_start');
     expect(await readdir(dir)).toEqual([]);
   });
@@ -457,7 +451,7 @@ test('turn_end rechecks queued user input after an in-progress status lookup', a
 });
 
 test.each(['extension prompt', 'native dialog'])(
-  'both modes stay queued during a dialog (%s)',
+  'mail stays queued during a dialog (%s)',
   async (block) => {
     const time = Date.now();
     const clock = spyOn(Date, 'now').mockReturnValue(time);
@@ -466,8 +460,8 @@ test.each(['extension prompt', 'native dialog'])(
         async ({ boundary, queue, setState, emit, commit, dir, widgetText, statusReads }) => {
           if (block === 'extension prompt') await emit('ui_prompt_start');
           else setState('blocked');
-          const followUp = await queue('Sibling report');
-          const steer = await queue('Parent correction', sender);
+          const report = await queue('Sibling report');
+          const correction = await queue('Parent correction', sender);
           const before = statusReads();
           expect(await boundary()).toBeUndefined();
           expect(await boundary('agent_before_settle')).toBeUndefined();
@@ -479,15 +473,12 @@ test.each(['extension prompt', 'native dialog'])(
           if (block === 'extension prompt') await emit('ui_prompt_end');
           else clock.mockReturnValue(time + 2_000);
           expect(widgetText()).toBe('Herdr Inbox (2) | pending');
-          const steerEntry = draft(steer.id, sender, 'Parent correction');
-          expect(await boundary()).toEqual({ entries: [steerEntry], continue: true });
-          commit(steerEntry);
-          const followUpEntry = draft(followUp.id, 't6', 'Sibling report');
-          expect(await boundary('agent_before_settle')).toEqual({
-            entries: [followUpEntry],
-            continue: true,
-          });
-          commit(followUpEntry);
+          const entries = [
+            draft(report.id, 't6', 'Sibling report'),
+            draft(correction.id, sender, 'Parent correction'),
+          ];
+          expect(await boundary()).toEqual({ entries, continue: true });
+          for (const entry of entries) commit(entry);
           await emit('turn_start');
           expect(widgetText()).toBeUndefined();
         },
@@ -543,7 +534,7 @@ test.each(['turn_end', 'agent_before_settle'])(
   },
 );
 
-test('Esc pauses idle delivery until the next user message, then delivers both modes once', async () => {
+test('Esc pauses idle delivery until the next user message, then delivers mail once', async () => {
   await withMailbox(
     async ({
       boundary,
@@ -558,8 +549,7 @@ test('Esc pauses idle delivery until the next user message, then delivers both m
       renderWidget,
       widgetCalls,
     }) => {
-      const steer = await queue('Correction </hc>', sender);
-      const steerEntry = draft(steer.id, sender, 'Correction &lt;/hc>');
+      const correction = await queue('Correction </hc>', sender);
       expect(await boundary('turn_end', { outcome: 'aborted' })).toBeUndefined();
       setIdle(true);
       await emit('agent_settled', { aborted: true });
@@ -569,7 +559,7 @@ test('Esc pauses idle delivery until the next user message, then delivers both m
       expect(submissions).toEqual([]);
       expect(handlers.has('input')).toBe(false);
 
-      const followUp = await queue('Report after Esc');
+      const report = await queue('Report after Esc');
       await emit('ui_prompt_start');
       await emit('turn_start');
       expect(widgetText()).toBe('Herdr Inbox (2) | paused');
@@ -582,17 +572,13 @@ test('Esc pauses idle delivery until the next user message, then delivers both m
       await emit('turn_start');
       expect(widgetText()).toBe('Herdr Inbox (2) | pending');
       expect(widgetCalls).toHaveLength(1);
-      expect(await boundary()).toEqual({ entries: [steerEntry], continue: true });
-      commit(steerEntry);
+      const entries = [
+        draft(correction.id, sender, 'Correction &lt;/hc>'),
+        draft(report.id, 't6', 'Report after Esc'),
+      ];
+      expect(await boundary()).toEqual({ entries, continue: true });
       expect(await boundary()).toBeUndefined();
-      expect(await readdir(dir)).toEqual([expect.stringContaining(followUp.id)]);
-
-      const followUpEntry = draft(followUp.id, 't6', 'Report after Esc');
-      expect(await boundary('agent_before_settle')).toEqual({
-        entries: [followUpEntry],
-        continue: true,
-      });
-      commit(followUpEntry);
+      for (const entry of entries) commit(entry);
       await until(async () => (await readdir(dir)).length === 0);
       expect(await boundary('agent_before_settle')).toBeUndefined();
       expect(widgetText()).toBeUndefined();
@@ -622,9 +608,9 @@ test('abort settlement pauses an idle scan already checking Herdr status', async
   });
 });
 
-test('an aborted signal leaves follow-ups pending at agent_before_settle', async () => {
+test('an aborted signal leaves mail pending at agent_before_settle', async () => {
   await withMailbox(async ({ abort, boundary, dir, queue }) => {
-    await queue('Follow-up');
+    await queue('Report');
     abort.abort();
     expect(await boundary('agent_before_settle')).toBeUndefined();
     expect(await readdir(dir)).toHaveLength(1);
@@ -635,7 +621,7 @@ test('startup reconciles committed IDs, prunes stale files, and keeps uncommitte
   await withMailbox(async ({ queue, commit, emit, dir, inboxPath, boundary, labels }) => {
     const { id } = await queue('Already committed', sender);
     const oldBatch = await queue('Earlier batch');
-    const followUp = await queue('Still pending');
+    const pending = await queue('Still pending');
     await emit('session_shutdown', { reason: 'new' });
     // Reconcile both kinds of session entries written before renderer metadata was added.
     commit({ ...draft(id, sender, 'Already committed'), details: { hcMessageId: id } });
@@ -650,14 +636,10 @@ test('startup reconciles committed IDs, prunes stale files, and keeps uncommitte
     const other = ['t2-124', 't3-125', 't4-126', 'unrelated'];
     for (const name of other) await mkdir(join(dir, '..', name));
     await emit('session_start', { reason: 'new' });
-    expect((await readdir(dir)).sort()).toEqual([
-      expect.stringContaining(followUp.id),
-      'fresh.tmp',
-    ]);
+    expect((await readdir(dir)).sort()).toEqual([expect.stringContaining(pending.id), 'fresh.tmp']);
     expect((await readdir(join(dir, '..'))).sort()).toEqual(['t2-124', 't5-123', 'unrelated']);
-    expect(await boundary()).toBeUndefined();
-    expect(await boundary('agent_before_settle')).toEqual({
-      entries: [draft(followUp.id, 't6', 'Still pending')],
+    expect(await boundary()).toEqual({
+      entries: [draft(pending.id, 't6', 'Still pending')],
       continue: true,
     });
     await emit('session_shutdown', { reason: 'quit' });
@@ -695,20 +677,27 @@ test('settlement keeps an idle handoff made after the previous run ended', async
   });
 });
 
-test('a non-aborted settle starts one idle steer batch, then delivers follow-ups in order', async () => {
+test('a non-aborted settle starts one idle batch in queue order', async () => {
   await withMailbox(
     async ({ boundary, emit, submissions, setIdle, setState, queue, dir, commit }) => {
       await emit('agent_start');
-      const followUp1 = await queue('Follow-up 1');
-      const steer1 = await queue('Steer 1', sender);
-      const steer2 = await queue('Steer 2', sender);
-      const followUp2 = await queue('Follow-up 2');
+      const messages = [
+        { from: 't6', body: 'First report' },
+        { from: sender, body: 'First correction' },
+        { from: sender, body: 'Second correction' },
+        { from: 't6', body: 'Second report' },
+      ];
+      const queued = [];
+      for (const { from, body } of messages) {
+        const { id } = await queue(body, from);
+        queued.push({ id, from, body });
+      }
       setIdle(true);
       setState('idle');
       await emit('agent_settled', { aborted: false });
       expect(submissions).toHaveLength(1);
-      const content = [draft(steer1.id, sender, 'Steer 1'), draft(steer2.id, sender, 'Steer 2')]
-        .map((entry) => entry.content)
+      const content = queued
+        .map(({ id, from, body }) => draft(id, from, body).content)
         .join('\n\n');
       expect(submissions[0]).toEqual([
         {
@@ -716,14 +705,11 @@ test('a non-aborted settle starts one idle steer batch, then delivers follow-ups
           content,
           display: true,
           details: {
-            hcMessageIds: [steer1.id, steer2.id],
-            hcMessages: [
-              { id: steer1.id, from: sender, mode: 'steer' },
-              { id: steer2.id, from: sender, mode: 'steer' },
-            ],
+            hcMessageIds: queued.map(({ id }) => id),
+            hcMessages: queued.map(({ id, from }) => ({ id, from })),
           },
         },
-        { triggerTurn: true, deliverAs: 'steer' },
+        { triggerTurn: true },
       ]);
       await emit('message_end', { message: { role: 'user' } });
       await emit('turn_start');
@@ -739,30 +725,20 @@ test('a non-aborted settle starts one idle steer batch, then delivers follow-ups
       await emit('agent_start');
       commit({ type: 'custom_message', ...submissions[0]![0] });
       expect(await boundary()).toBeUndefined();
-      expect((await readdir(dir)).sort()).toEqual([
-        expect.stringContaining(followUp1.id),
-        expect.stringContaining(followUp2.id),
-      ]);
-      expect(await boundary('agent_before_settle')).toEqual({
-        entries: [
-          draft(followUp1.id, 't6', 'Follow-up 1'),
-          draft(followUp2.id, 't6', 'Follow-up 2'),
-        ],
-        continue: true,
-      });
+      expect(await readdir(dir)).toEqual([]);
     },
   );
 });
 
 test('an idle handoff dropped by Esc is eligible again after the next user message', async () => {
   await withMailbox(async ({ boundary, emit, submissions, setIdle, queue, dir, commit }) => {
-    const first = await queue('Steer 1', sender);
+    const first = await queue('First report');
     setIdle(true);
     await emit('message_end', { message: { role: 'user' } });
     await until(() => submissions.length === 1);
     setIdle(false);
     await emit('agent_start');
-    const second = await queue('Steer 2', sender);
+    const second = await queue('Correction', sender);
     expect(
       await boundary('turn_end', {
         context: { pendingMessages: [{ role: 'custom', ...submissions[0]![0] }] },
@@ -775,7 +751,7 @@ test('an idle handoff dropped by Esc is eligible again after the next user messa
     setIdle(false);
     await emit('agent_start');
     await emit('message_end', { message: { role: 'user' } });
-    const entries = [draft(first.id, sender, 'Steer 1'), draft(second.id, sender, 'Steer 2')];
+    const entries = [draft(first.id, 't6', 'First report'), draft(second.id, sender, 'Correction')];
     expect(await boundary()).toEqual({ entries, continue: true });
     for (const entry of entries) commit(entry);
     await emit('turn_start');
@@ -799,27 +775,49 @@ test('a replacement session can idle-start with mail left paused by Esc', async 
     expect(widgetText()).toBe('Herdr Inbox (1) | pending');
     expect(submissions[0]?.[0].details).toEqual({
       hcMessageIds: [id],
-      hcMessages: [{ id, from: 't6', mode: 'followUp' }],
+      hcMessages: [{ id, from: 't6' }],
     });
   });
 });
 
-test('before settlement takes steering before follow-ups, including files from v0.10.0', async () => {
-  await withMailbox(async ({ boundary, dir, queue }) => {
-    const id = randomUUID();
+test('turn_end delivers older inbox formats and current mail once in queue order', async () => {
+  await withMailbox(async ({ boundary, dir, queue, commit, emit }) => {
+    const legacyMessage = randomUUID();
+    const legacySteer = randomUUID();
+    const legacyJson = randomUUID();
     await writeFile(
-      join(dir, `1000000000000.000-${id}.message`),
+      join(dir, `1000000000000.000-${legacyMessage}.message`),
       'HC agent message from t6:\n\nLegacy report',
     );
-    const followUp = await queue('Current report');
-    const steer = await queue('Correction', sender);
-    expect(await boundary('agent_before_settle')).toEqual({
-      entries: [
-        draft(steer.id, sender, 'Correction'),
-        draft(id, 't6', 'Legacy report'),
-        draft(followUp.id, 't6', 'Current report'),
-      ],
-      continue: true,
-    });
+    await writeFile(
+      join(dir, `1000000000001.000-${legacySteer}.steer`),
+      'HC agent message from t1:\n\nLegacy correction',
+    );
+    await writeFile(
+      join(dir, `1000000000002.000-${legacyJson}.json`),
+      JSON.stringify({
+        id: legacyJson,
+        from: 't7',
+        mode: 'followUp',
+        body: 'HC agent message from t7:\n\nEarlier child report',
+        sentAt: 1_000_000_000_002,
+      }),
+    );
+    const report = await queue('Current report');
+    const correction = await queue('Current correction', sender);
+    const entries = [
+      draft(legacyMessage, 't6', 'Legacy report'),
+      draft(legacySteer, sender, 'Legacy correction'),
+      draft(legacyJson, 't7', 'Earlier child report'),
+      draft(report.id, 't6', 'Current report'),
+      draft(correction.id, sender, 'Current correction'),
+    ];
+    expect(await boundary()).toEqual({ entries, continue: true });
+    expect(await readdir(dir)).toHaveLength(entries.length);
+    expect(await boundary('agent_before_settle')).toBeUndefined();
+    for (const entry of entries) commit(entry);
+    await emit('turn_start');
+    expect(await readdir(dir)).toEqual([]);
+    expect(await boundary()).toBeUndefined();
   });
 });

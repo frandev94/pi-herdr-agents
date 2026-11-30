@@ -86,7 +86,7 @@ test('a child queues a final model error notice for its blocked parent', async (
     await emit('agent_settled', { aborted: false });
     expect(await readNotice(dir)).toMatchObject({
       from: 't5',
-      mode: 'followUp',
+      mode: 'steer',
       body: expect.stringContaining(
         't5 (reviewer) stopped with an error and cannot report on its own:\n\ncontent_filter: the model refused',
       ),
