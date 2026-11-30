@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
 
 - Deliver all Herdr inbox messages in queue order at the next available turn boundary, or start a run when the recipient is idle. This includes child reports, peer messages, automatic notices, and mail queued before upgrading. Delivered messages show the sender without a delivery mode.
 
