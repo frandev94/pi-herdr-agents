@@ -15,3 +15,11 @@ pi-herdr-agents is a Pi extension for agent collaboration in Herdr Core, built w
 3. Push the branch and the tag: `git push origin main vX.Y.Z`.
 4. Publish to npm: `npm publish`.
 5. Create the GitHub release from the tag, using the version's `CHANGELOG.md` section as its notes: `gh release create vX.Y.Z --verify-tag --title "X.Y.Z" --notes-file <notes>`.
+
+## Fork
+
+- This repo is a fork of `jwu/pi-herdr-agents`.
+- The `upstream` remote is `jwu` and `origin` is `frandev94`.
+- Never push to `upstream`.
+- Never run `npm publish` while the package is named `@johnnywu/pi-herdr-agents`; that npm name is not ours.
+- Make no versions, tags or releases without Fran's OK. The `## Releasing` steps apply only to upstream.
